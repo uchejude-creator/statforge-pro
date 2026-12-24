@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  areLegsCombinable,
+  buildScoreMatrix,
+  calculateMarketProbabilities,
+  estimateExpectedGoals,
+  evaluateMarketCandidate,
+  removeVigDoubleChance,
+  removeVigMutuallyExclusive,
+  selectOptimalDailyPick,
+} from "../poisson.ts";
+import { settleDailyPick, settlePickLeg } from "../settlement.ts";
+import { parseLastTwoSeasonsH2H } from "../stage1-parsers.ts";
+import type { H2HSummary, PickLeg } from "../../types/statforge.ts";
+
+test("Poisson score matrix sums to 1.0 and derives valid market probabilities", () => {
+  const xg = estimateExpectedGoals({
+    leagueAvgHomeGoals: 1.5,
+    leagueAvgAwayGoals: 1.15,
+    homeSeasonScoredPerGame: 2.0,
+    homeSeasonConcededPerGame: 0.9,
+    awaySeasonScoredPerGame: 1.1,
+    awaySeasonConcededPerGame: 1.5,
+    homeLast10ScoredPerGame: 2.1,
+    homeLast10ConcededPerGame: 0.8,
+    awayLast10ScoredPerGame: 1.0,
+    awayLast10ConcededPerGame: 1.6,
+    homeLast5HomeScoredPerGame: 2.2,
+    homeLast5HomeConcededPerGame: 0.8,
+    awayLast5AwayScoredPerGame: 0.9,
+    awayLast5AwayConcededPerGame: 1.7,
+  });
+
+  assert.ok(xg.lambdaHome > xg.lambdaAway, "Stronger home team should have higher xG");
+
+  const matrix = buildScoreMatrix(xg.lambdaHome, xg.lambdaAway);
+  const totalProb = matrix.flat().reduce((acc, p) => acc + p, 0);
+  assert.ok(Math.abs(totalProb - 1) < 1e-9, `Matrix sum was ${totalProb}`);
+
+  const probs = calculateMarketProbabilities(xg.lambdaHome, xg.lambdaAway);
+  assert.ok(Math.abs(probs.OVER_1_5 + probs.UNDER_1_5 - 1) < 1e-9);
+  assert.ok(Math.abs(probs.DNB_HOME + probs.DNB_AWAY - 1) < 1e-9);
+  assert.ok(probs["1X"] > probs.X2);
+});
+
+test("Vig removal normalizes 2-way and overlapping 3-way Double Chance correctly", () => {
+  const [fairOver, fairUnder] = removeVigMutuallyExclusive([1.9, 1.9]);
+  assert.ok(Math.abs(fairOver - 0.5) < 1e-9);
+  assert.ok(Math.abs(fairUnder - 0.5) < 1e-9);
+
+  const dc = removeVigDoubleChance(1.3, 1.28, 2.25);
+  const dcSum = dc.fair1X + dc.fair12 + dc.fairX2;
+  assert.ok(Math.abs(dcSum - 2.0) < 1e-9, `Double Chance fair sum should be 2.0, got ${dcSum}`);
+});
+
+test("H2H parser excludes friendlies and older seasons and flags < 2 meetings", () => {
+  const raw = [
+    {
+      fixture: { id: 1, date: "2026-03-10T15:00:00Z", status: { short: "FT" } },
+      league: { id: 39, name: "Premier League", country: "England", season: 2025 },
+      teams: { home: { id: 1, name: "A" }, away: { id: 2, name: "B" } },
+      goals: { home: 2, away: 1 },
+    },
+    {
+      fixture: { id: 2, date: "2025-08-01T15:00:00Z", status: { short: "FT" } },
+      league: { id: 667, name: "Club Friendlies", country: "World", season: 2025 },
+      teams: { home: { id: 1, name: "A" }, away: { id: 2, name: "B" } },
+      goals: { home: 0, away: 0 },
+    },
+    {
+      fixture: { id: 3, date: "2022-04-10T15:00:00Z", status: { short: "FT" } },
+      league: { id: 39, name: "Premier League", country: "England", season: 2021 },
+      teams: { home: { id: 1, name: "A" }, away: { id: 2, name: "B" } },
+      goals: { home: 1, away: 1 },
+    },
+  ];
+
+  const h2h = parseLastTwoSeasonsH2H(raw, 2026);
+  assert.equal(h2h.meetingsCount, 1);
+  assert.equal(h2h.insufficient, true);
+  assert.equal(h2h.bttsRate, null);
+});
+
+test("BTTS-heavy H2H automatically downgrades Under 2.5 picks", () => {
+  const heavyBttsH2H: H2HSummary = {
+    meetingsCount: 4,
+    bttsCount: 3,
+    bttsRate: 75,
+    insufficient: false,
+    recentScores: [],
+  };
+
+  const evaluated = evaluateMarketCandidate({
+    marketCode: "UNDER_2_5",
+    decimalOdds: 1.85,
+    fairImpliedProb: 0.51,
+    rawModelProb: 0.58,
+    h2h: heavyBttsH2H,
+    sampleCompleteness: 1,
+  });
+
+  assert.equal(evaluated.bttsDowngraded, true);
+  assert.ok(evaluated.modelProb <= 0.501, "Model prob should receive haircut");
+  assert.ok(evaluated.edgePercent < 0, "Haircut should erase marginal edge");
+});
+
+test("Combo selector rejects same-match legs, >2.20 odds, and stacked Under 2.5", () => {
+  const makeLeg = (overrides: Partial<PickLeg>): PickLeg => ({
+    fixtureId: 100,
+    leagueId: 39,
+    leagueName: "Premier League",
+    leagueCountry: "England",
+    kickoffUtc: "2026-12-24T17:00:00Z",
+    homeTeam: "Home A",
+    awayTeam: "Away A",
+    marketCode: "1X",
+    marketLabel: "Double Chance — Home or Draw (1X)",
+    decimalOdds: 1.35,
+    rawImpliedProb: 0.7407,
+    fairImpliedProb: 0.71,
+    modelProb: 0.79,
+    edgePercent: 8.0,
+    confidenceScore: 84,
+    expectedHomeGoals: 1.8,
+    expectedAwayGoals: 0.8,
+    h2h: { meetingsCount: 3, bttsCount: 1, bttsRate: 33.3, insufficient: false, recentScores: [] },
+    bttsDowngraded: false,
+    newsStatus: "verified",
+    newsNotes: [],
+    legStatus: "pending",
+    finalHomeGoals: null,
+    finalAwayGoals: null,
+    ...overrides,
+  });
+
+  const legA = makeLeg({ fixtureId: 101, decimalOdds: 1.35, marketCode: "1X" });
+  const legASame = makeLeg({ fixtureId: 101, decimalOdds: 1.4, marketCode: "OVER_1_5" });
+  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.38, marketCode: "OVER_1_5" });
+  const legTooHigh = makeLeg({ fixtureId: 103, decimalOdds: 1.75, marketCode: "DNB_HOME" });
+
+  assert.equal(areLegsCombinable(legA, legASame), false, "Cannot pair same match");
+  assert.equal(areLegsCombinable(legA, legTooHigh), false, "1.35 * 1.75 = 2.3625 > 2.20");
+  assert.equal(areLegsCombinable(legA, legB), true, "1.35 * 1.38 = 1.863 is valid");
+
+  const u25A = makeLeg({ fixtureId: 201, decimalOdds: 1.35, marketCode: "UNDER_2_5" });
+  const u25B = makeLeg({ fixtureId: 202, decimalOdds: 1.35, marketCode: "UNDER_2_5" });
+  assert.equal(areLegsCombinable(u25A, u25B), false, "Must not stack two Under 2.5 legs");
+
+  const pick = selectOptimalDailyPick({
+    slateDate: "2026-12-24",
+    candidates: [legA, legB],
+    isMock: true,
+  });
+  assert.equal(pick.pickType, "combo");
+  assert.equal(pick.legs.length, 2);
+  assert.ok(pick.combinedOdds !== null && pick.combinedOdds >= 1.5 && pick.combinedOdds <= 2.2);
+
+  const noPick = selectOptimalDailyPick({
+    slateDate: "2026-12-24",
+    candidates: [makeLeg({ fixtureId: 301, decimalOdds: 1.8, edgePercent: -1.5 })],
+    isMock: true,
+  });
+  assert.equal(noPick.pickType, "no_pick");
+});
+
+test("DNB / AH 0 draw settles as push_void and counts as 1.00 odds in a 2-leg combo", () => {
+  assert.equal(settlePickLeg("DNB_HOME", 1, 1), "push_void");
+  assert.equal(settlePickLeg("AH_0_AWAY", 2, 2), "push_void");
+  assert.equal(settlePickLeg("AH_MINUS_0_5_HOME", 1, 1), "lost");
+  assert.equal(settlePickLeg("1X", 1, 1), "won");
+
+  const comboSettlement = settleDailyPick([
+    {
+      fixtureId: 1,
+      leagueId: 1,
+      leagueName: "L1",
+      leagueCountry: "C1",
+      kickoffUtc: "",
+      homeTeam: "H1",
+      awayTeam: "A1",
+      marketCode: "DNB_HOME",
+      marketLabel: "DNB Home",
+      decimalOdds: 1.4,
+      rawImpliedProb: 0.71,
+      fairImpliedProb: 0.68,
+      modelProb: 0.75,
+      edgePercent: 7,
+      confidenceScore: 80,
+      expectedHomeGoals: 1.7,
+      expectedAwayGoals: 0.9,
+      h2h: { meetingsCount: 2, bttsCount: 0, bttsRate: 0, insufficient: false, recentScores: [] },
+      bttsDowngraded: false,
+      newsStatus: "verified",
+      newsNotes: [],
+      legStatus: "push_void",
+      finalHomeGoals: 1,
+      finalAwayGoals: 1,
+    },
+    {
+      fixtureId: 2,
+      leagueId: 1,
+      leagueName: "L1",
+      leagueCountry: "C1",
+      kickoffUtc: "",
+      homeTeam: "H2",
+      awayTeam: "A2",
+      marketCode: "OVER_1_5",
+      marketLabel: "Over 1.5",
+      decimalOdds: 1.32,
+      rawImpliedProb: 0.75,
+      fairImpliedProb: 0.72,
+      modelProb: 0.79,
+      edgePercent: 7,
+      confidenceScore: 82,
+      expectedHomeGoals: 1.9,
+      expectedAwayGoals: 1.1,
+      h2h: { meetingsCount: 3, bttsCount: 2, bttsRate: 66.7, insufficient: false, recentScores: [] },
+      bttsDowngraded: false,
+      newsStatus: "verified",
+      newsNotes: [],
+      legStatus: "won",
+      finalHomeGoals: 2,
+      finalAwayGoals: 1,
+    },
+  ]);
+
+  assert.equal(comboSettlement.status, "won");
+  assert.equal(comboSettlement.settledOdds, 1.32);
+});

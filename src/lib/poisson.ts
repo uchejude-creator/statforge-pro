@@ -1,0 +1,513 @@
+import type {
+  DailyPickCard,
+  H2HSummary,
+  MarketCode,
+  PickLeg,
+} from "@/types/statforge";
+
+export const MIN_TARGET_ODDS = 1.5;
+export const MAX_TARGET_ODDS = 2.2;
+export const MIN_EDGE_PERCENT = 2.0; // Minimum positive edge after vig removal
+export const BTTS_DOWNGRADE_THRESHOLD = 60; // >= 60% H2H BTTS downgrades Under 2.5
+
+export const MARKET_LABELS: Record<MarketCode, string> = {
+  "1X": "Double Chance — Home or Draw (1X)",
+  X2: "Double Chance — Away or Draw (X2)",
+  DNB_HOME: "Draw No Bet — Home",
+  DNB_AWAY: "Draw No Bet — Away",
+  OVER_1_5: "Over 1.5 Goals",
+  UNDER_1_5: "Under 1.5 Goals",
+  UNDER_2_5: "Under 2.5 Goals",
+  AH_0_HOME: "Asian Handicap 0 — Home",
+  AH_0_AWAY: "Asian Handicap 0 — Away",
+  AH_MINUS_0_5_HOME: "Asian Handicap -0.5 — Home",
+  AH_MINUS_0_5_AWAY: "Asian Handicap -0.5 — Away",
+};
+
+export interface TeamStatsInput {
+  leagueAvgHomeGoals: number;
+  leagueAvgAwayGoals: number;
+  homeSeasonScoredPerGame: number;
+  homeSeasonConcededPerGame: number;
+  awaySeasonScoredPerGame: number;
+  awaySeasonConcededPerGame: number;
+  // Last 10 overall form (optional if team has played < 5 games, falls back to season)
+  homeLast10ScoredPerGame: number | null;
+  homeLast10ConcededPerGame: number | null;
+  awayLast10ScoredPerGame: number | null;
+  awayLast10ConcededPerGame: number | null;
+  // Last 5 venue-specific form (home team at home, away team away)
+  homeLast5HomeScoredPerGame: number | null;
+  homeLast5HomeConcededPerGame: number | null;
+  awayLast5AwayScoredPerGame: number | null;
+  awayLast5AwayConcededPerGame: number | null;
+}
+
+export interface ExpectedGoalsResult {
+  lambdaHome: number;
+  lambdaAway: number;
+}
+
+/**
+ * Estimates Poisson expected goals (lambdaHome, lambdaAway) by blending:
+ * - 45% season venue-adjusted attack/defense strength from league standings
+ * - 30% last 10 overall form
+ * - 25% last 5 home/away venue form
+ */
+export function estimateExpectedGoals(
+  input: TeamStatsInput
+): ExpectedGoalsResult {
+  const avgHome = Math.max(0.6, input.leagueAvgHomeGoals);
+  const avgAway = Math.max(0.5, input.leagueAvgAwayGoals);
+
+  const blend = (
+    seasonVal: number,
+    last10Val: number | null,
+    last5VenueVal: number | null
+  ): number => {
+    let weightedSum = seasonVal * 0.45;
+    let totalWeight = 0.45;
+
+    if (last10Val !== null && Number.isFinite(last10Val)) {
+      weightedSum += last10Val * 0.3;
+      totalWeight += 0.3;
+    }
+    if (last5VenueVal !== null && Number.isFinite(last5VenueVal)) {
+      weightedSum += last5VenueVal * 0.25;
+      totalWeight += 0.25;
+    }
+    return weightedSum / totalWeight;
+  };
+
+  const homeScored = blend(
+    input.homeSeasonScoredPerGame,
+    input.homeLast10ScoredPerGame,
+    input.homeLast5HomeScoredPerGame
+  );
+  const homeConceded = blend(
+    input.homeSeasonConcededPerGame,
+    input.homeLast10ConcededPerGame,
+    input.homeLast5HomeConcededPerGame
+  );
+  const awayScored = blend(
+    input.awaySeasonScoredPerGame,
+    input.awayLast10ScoredPerGame,
+    input.awayLast5AwayScoredPerGame
+  );
+  const awayConceded = blend(
+    input.awaySeasonConcededPerGame,
+    input.awayLast10ConcededPerGame,
+    input.awayLast5AwayConcededPerGame
+  );
+
+  const homeAttackStrength = homeScored / avgHome;
+  const awayDefenseWeakness = awayConceded / avgHome;
+  const awayAttackStrength = awayScored / avgAway;
+  const homeDefenseWeakness = homeConceded / avgAway;
+
+  const rawLambdaHome = homeAttackStrength * awayDefenseWeakness * avgHome;
+  const rawLambdaAway = awayAttackStrength * homeDefenseWeakness * avgAway;
+
+  // Guard against extreme division outliers while preserving real variance
+  const clamp = (val: number, min: number, max: number) =>
+    Math.min(max, Math.max(min, val));
+
+  return {
+    lambdaHome: Number(clamp(rawLambdaHome, 0.25, 4.2).toFixed(3)),
+    lambdaAway: Number(clamp(rawLambdaAway, 0.2, 3.8).toFixed(3)),
+  };
+}
+
+function factorial(n: number): number {
+  let result = 1;
+  for (let i = 2; i <= n; i++) {
+    result *= i;
+  }
+  return result;
+}
+
+export function poissonPmf(k: number, lambda: number): number {
+  if (lambda <= 0) return k === 0 ? 1 : 0;
+  return (Math.pow(lambda, k) * Math.exp(-lambda)) / factorial(k);
+}
+
+/**
+ * Computes exact goal-score probability matrix P(H=i, A=j) for i,j in 0..10
+ * with a mild Dixon-Coles low-score correlation adjustment (rho = -0.04).
+ */
+export function buildScoreMatrix(
+  lambdaHome: number,
+  lambdaAway: number,
+  maxGoals: number = 10
+): number[][] {
+  const rho = -0.04;
+  const matrix: number[][] = [];
+  let sum = 0;
+
+  for (let h = 0; h <= maxGoals; h++) {
+    const row: number[] = [];
+    const pH = poissonPmf(h, lambdaHome);
+    for (let a = 0; a <= maxGoals; a++) {
+      let prob = pH * poissonPmf(a, lambdaAway);
+
+      // Dixon-Coles low-score dependency adjustment
+      if (h === 0 && a === 0) {
+        prob *= Math.max(0.5, 1 - lambdaHome * lambdaAway * rho);
+      } else if (h === 0 && a === 1) {
+        prob *= Math.max(0.5, 1 + lambdaHome * rho);
+      } else if (h === 1 && a === 0) {
+        prob *= Math.max(0.5, 1 + lambdaAway * rho);
+      } else if (h === 1 && a === 1) {
+        prob *= Math.max(0.5, 1 - rho);
+      }
+
+      row.push(prob);
+      sum += prob;
+    }
+    matrix.push(row);
+  }
+
+  // Normalize so matrix sums strictly to 1.0
+  if (sum > 0) {
+    for (let h = 0; h <= maxGoals; h++) {
+      for (let a = 0; a <= maxGoals; a++) {
+        matrix[h][a] /= sum;
+      }
+    }
+  }
+
+  return matrix;
+}
+
+/**
+ * Derives model probabilities for all allowed high-predictability markets.
+ */
+export function calculateMarketProbabilities(
+  lambdaHome: number,
+  lambdaAway: number
+): Record<MarketCode, number> {
+  const matrix = buildScoreMatrix(lambdaHome, lambdaAway);
+  let pHomeWin = 0;
+  let pDraw = 0;
+  let pAwayWin = 0;
+  let pOver15 = 0;
+  let pUnder15 = 0;
+  let pUnder25 = 0;
+
+  for (let h = 0; h < matrix.length; h++) {
+    for (let a = 0; a < matrix[h].length; a++) {
+      const p = matrix[h][a];
+      if (h > a) pHomeWin += p;
+      else if (h === a) pDraw += p;
+      else pAwayWin += p;
+
+      const total = h + a;
+      if (total >= 2) pOver15 += p;
+      else pUnder15 += p;
+
+      if (total <= 2) pUnder25 += p;
+    }
+  }
+
+  const nonDraw = Math.max(0.0001, pHomeWin + pAwayWin);
+  const pDnbHome = pHomeWin / nonDraw;
+  const pDnbAway = pAwayWin / nonDraw;
+
+  return {
+    "1X": pHomeWin + pDraw,
+    X2: pAwayWin + pDraw,
+    DNB_HOME: pDnbHome,
+    DNB_AWAY: pDnbAway,
+    OVER_1_5: pOver15,
+    UNDER_1_5: pUnder15,
+    UNDER_2_5: pUnder25,
+    AH_0_HOME: pDnbHome,
+    AH_0_AWAY: pDnbAway,
+    AH_MINUS_0_5_HOME: pHomeWin,
+    AH_MINUS_0_5_AWAY: pAwayWin,
+  };
+}
+
+/**
+ * Raw implied probability from decimal odds (1 / odds).
+ */
+export function rawImpliedProbability(decimalOdds: number): number {
+  if (!Number.isFinite(decimalOdds) || decimalOdds <= 1.0) return 1;
+  return 1 / decimalOdds;
+}
+
+/**
+ * Removes bookmaker margin (vig) proportionally from mutually exclusive outcomes
+ * (e.g., 2-way Over/Under, DNB, Asian Handicap, or 3-way 1X2).
+ * Returns fair probabilities summing to 1.0.
+ */
+export function removeVigMutuallyExclusive(oddsList: number[]): number[] {
+  const rawProbs = oddsList.map(rawImpliedProbability);
+  const overround = rawProbs.reduce((acc, p) => acc + p, 0);
+  if (overround <= 0) return rawProbs;
+  return rawProbs.map((p) => p / overround);
+}
+
+/**
+ * Removes vig from 3-way Double Chance odds [1X, 12, X2].
+ * Because each underlying outcome (1, X, 2) appears in exactly two Double Chance selections,
+ * fair probabilities satisfy P(1X) + P(12) + P(X2) = 2.0.
+ */
+export function removeVigDoubleChance(
+  odds1X: number,
+  odds12: number,
+  oddsX2: number
+): { fair1X: number; fair12: number; fairX2: number } {
+  const r1X = rawImpliedProbability(odds1X);
+  const r12 = rawImpliedProbability(odds12);
+  const rX2 = rawImpliedProbability(oddsX2);
+  const sum = r1X + r12 + rX2;
+
+  if (sum <= 0) {
+    return { fair1X: r1X, fair12: r12, fairX2: rX2 };
+  }
+
+  return {
+    fair1X: Math.min(0.99, (2 * r1X) / sum),
+    fair12: Math.min(0.99, (2 * r12) / sum),
+    fairX2: Math.min(0.99, (2 * rX2) / sum),
+  };
+}
+
+export interface EvaluatedMarketCandidate {
+  marketCode: MarketCode;
+  marketLabel: string;
+  decimalOdds: number;
+  rawImpliedProb: number;
+  fairImpliedProb: number;
+  modelProb: number;
+  edgePercent: number;
+  confidenceScore: number;
+  bttsDowngraded: boolean;
+}
+
+/**
+ * Evaluates a single market candidate, applying the automatic BTTS-heavy
+ * downgrade rule on Under 2.5 picks and computing a 0-100 confidence score.
+ */
+export function evaluateMarketCandidate(params: {
+  marketCode: MarketCode;
+  decimalOdds: number;
+  fairImpliedProb: number;
+  rawModelProb: number;
+  h2h: H2HSummary;
+  sampleCompleteness: number; // 0..1 based on standings + form availability
+}): EvaluatedMarketCandidate {
+  const rawImpliedProb = rawImpliedProbability(params.decimalOdds);
+  let modelProb = params.rawModelProb;
+  let bttsDowngraded = false;
+
+  // Rule 4: Automatically downgrade Under 2.5 when recent H2H frequently hits BTTS
+  if (
+    params.marketCode === "UNDER_2_5" &&
+    !params.h2h.insufficient &&
+    params.h2h.bttsRate !== null &&
+    params.h2h.bttsRate >= BTTS_DOWNGRADE_THRESHOLD
+  ) {
+    bttsDowngraded = true;
+    // Apply meaningful probability haircut proportional to BTTS frequency
+    const penalty = params.h2h.bttsRate >= 75 ? 0.08 : 0.06;
+    modelProb = Math.max(0.05, modelProb - penalty);
+  }
+
+  const edgePercent = Number(
+    ((modelProb - params.fairImpliedProb) * 100).toFixed(2)
+  );
+
+  // Confidence score (0..100): combines safety (modelProb), verified edge, and data completeness
+  let score =
+    modelProb * 55 + // safety weight
+    Math.min(12, Math.max(0, edgePercent)) * 2.5 + // edge weight
+    params.sampleCompleteness * 15; // data reliability weight
+
+  if (params.h2h.insufficient) {
+    score -= 8;
+  }
+  if (bttsDowngraded) {
+    score -= 25;
+  }
+
+  const confidenceScore = Math.round(Math.min(98, Math.max(10, score)));
+
+  return {
+    marketCode: params.marketCode,
+    marketLabel: MARKET_LABELS[params.marketCode],
+    decimalOdds: Number(params.decimalOdds.toFixed(2)),
+    rawImpliedProb: Number(rawImpliedProb.toFixed(4)),
+    fairImpliedProb: Number(params.fairImpliedProb.toFixed(4)),
+    modelProb: Number(modelProb.toFixed(4)),
+    edgePercent,
+    confidenceScore,
+    bttsDowngraded,
+  };
+}
+
+/**
+ * Checks whether two legs from different matches are safe to combine.
+ * Enforces:
+ * - Never same match
+ * - Multiplied odds within [1.50, 2.20] (hard cap at 2.20)
+ * - Never stack two Under 2.5 legs blindly (especially if either has BTTS history or insufficient H2H)
+ * - Never pair a BTTS-downgraded Under 2.5 leg
+ */
+export function areLegsCombinable(legA: PickLeg, legB: PickLeg): boolean {
+  if (legA.fixtureId === legB.fixtureId) return false;
+
+  const combinedOdds = Number((legA.decimalOdds * legB.decimalOdds).toFixed(3));
+  if (combinedOdds < MIN_TARGET_ODDS || combinedOdds > MAX_TARGET_ODDS) {
+    return false;
+  }
+
+  // Never include a BTTS-downgraded Under 2.5 leg in a combo
+  if (legA.bttsDowngraded || legB.bttsDowngraded) {
+    return false;
+  }
+
+  // Never blindly stack identical Under 2.5 or Under 1.5 goal-suppression scripts
+  if (
+    (legA.marketCode === "UNDER_2_5" && legB.marketCode === "UNDER_2_5") ||
+    (legA.marketCode === "UNDER_1_5" && legB.marketCode === "UNDER_1_5")
+  ) {
+    return false;
+  }
+
+  // Require both legs to have positive model edge
+  if (legA.edgePercent < MIN_EDGE_PERCENT || legB.edgePercent < MIN_EDGE_PERCENT) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Ranks all qualifying single selections and valid 2-leg combinations by true
+ * safety and model value (not by chasing 2.20 odds), returning the optimal
+ * DailyPickCard or "no_pick" if nothing qualifies.
+ */
+export function selectOptimalDailyPick(params: {
+  slateDate: string;
+  candidates: PickLeg[];
+  isMock: boolean;
+}): DailyPickCard {
+  const generatedAt = new Date().toISOString();
+
+  // Filter out any legs with negative/insufficient edge or unverified critical news
+  const qualified = params.candidates.filter(
+    (leg) =>
+      leg.edgePercent >= MIN_EDGE_PERCENT &&
+      leg.modelProb >= 0.52 &&
+      !leg.bttsDowngraded &&
+      leg.newsStatus !== "unverified_caution"
+  );
+
+  // 1. Best Single in [1.50, 2.20]
+  const qualifyingSingles = qualified
+    .filter(
+      (leg) =>
+        leg.decimalOdds >= MIN_TARGET_ODDS && leg.decimalOdds <= MAX_TARGET_ODDS
+    )
+    .map((leg) => ({
+      leg,
+      // Safety-first value score: prioritizes true probability + edge + confidence
+      rankScore:
+        leg.modelProb * 60 + leg.edgePercent * 2.2 + leg.confidenceScore * 0.25,
+    }))
+    .sort((a, b) => b.rankScore - a.rankScore);
+
+  const bestSingle = qualifyingSingles[0] ?? null;
+
+  // 2. Best 2-Leg Combo from different matches with combined odds in [1.50, 2.20]
+  const comboCandidates: Array<{
+    legs: [PickLeg, PickLeg];
+    combinedOdds: number;
+    combinedProb: number;
+    combinedEdge: number;
+    rankScore: number;
+  }> = [];
+
+  for (let i = 0; i < qualified.length; i++) {
+    for (let j = i + 1; j < qualified.length; j++) {
+      const a = qualified[i];
+      const b = qualified[j];
+      if (!areLegsCombinable(a, b)) continue;
+
+      const combinedOdds = Number((a.decimalOdds * b.decimalOdds).toFixed(2));
+      const combinedProb = a.modelProb * b.modelProb;
+      const combinedFairProb = a.fairImpliedProb * b.fairImpliedProb;
+      const combinedEdge = (combinedProb - combinedFairProb) * 100;
+      const avgConfidence = (a.confidenceScore + b.confidenceScore) / 2;
+
+      if (combinedEdge < MIN_EDGE_PERCENT) continue;
+
+      // Slight variance discount (-3) for 2-leg combos so a combo only beats a single
+      // when its combined safety + edge genuinely exceeds the best single.
+      const rankScore =
+        combinedProb * 60 + combinedEdge * 2.2 + avgConfidence * 0.25 - 3;
+
+      comboCandidates.push({
+        legs: [a, b],
+        combinedOdds,
+        combinedProb,
+        combinedEdge,
+        rankScore,
+      });
+    }
+  }
+
+  comboCandidates.sort((a, b) => b.rankScore - a.rankScore);
+  const bestCombo = comboCandidates[0] ?? null;
+
+  if (!bestSingle && !bestCombo) {
+    return {
+      slateDate: params.slateDate,
+      pickType: "no_pick",
+      legs: [],
+      combinedOdds: null,
+      settledOdds: null,
+      status: "pending",
+      clvOdds: null,
+      clvPercent: null,
+      summaryNote:
+        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 1.50–2.20 odds.",
+      isMock: params.isMock,
+      generatedAt,
+    };
+  }
+
+  if (bestSingle && (!bestCombo || bestSingle.rankScore >= bestCombo.rankScore)) {
+    return {
+      slateDate: params.slateDate,
+      pickType: "single",
+      legs: [bestSingle.leg],
+      combinedOdds: bestSingle.leg.decimalOdds,
+      settledOdds: null,
+      status: "pending",
+      clvOdds: null,
+      clvPercent: null,
+      summaryNote: `Single selection ranked #1 on safety & model edge (+${bestSingle.leg.edgePercent.toFixed(1)}% vs fair line).`,
+      isMock: params.isMock,
+      generatedAt,
+    };
+  }
+
+  // bestCombo is guaranteed non-null here
+  const chosenCombo = bestCombo!;
+  return {
+    slateDate: params.slateDate,
+    pickType: "combo",
+    legs: chosenCombo.legs,
+    combinedOdds: chosenCombo.combinedOdds,
+    settledOdds: null,
+    status: "pending",
+    clvOdds: null,
+    clvPercent: null,
+    summaryNote: `2-leg cross-match combo (${chosenCombo.combinedOdds.toFixed(2)}x) with +${chosenCombo.combinedEdge.toFixed(1)}% combined fair edge.`,
+    isMock: params.isMock,
+    generatedAt,
+  };
+}

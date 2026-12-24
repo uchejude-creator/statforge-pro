@@ -1,0 +1,21 @@
+name: StatForge Pro Daily 06:00 WAT Slate
+
+on:
+  schedule:
+    # 05:00 UTC = 06:00 WAT (Africa/Lagos, UTC+1 year-round)
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-daily-slate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger StatForge Pro Daily Pipeline
+        run: |
+          if [ -z "${{ secrets.STATFORGE_APP_URL }}" ]; then
+            echo "Set STATFORGE_APP_URL secret in GitHub repository settings."
+            exit 1
+          fi
+          curl --fail-with-body -X POST \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.STATFORGE_APP_URL }}/api/cron/daily-slate"
