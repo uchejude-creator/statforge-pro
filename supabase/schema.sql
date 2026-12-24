@@ -82,6 +82,7 @@ create table if not exists public.daily_picks (
   clv_odds numeric(6, 3),
   clv_percent numeric(6, 2),
   summary_note text,
+  alternative_picks jsonb not null default '[]'::jsonb,
   is_mock boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()

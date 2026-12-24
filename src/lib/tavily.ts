@@ -241,7 +241,7 @@ export async function searchFixtureTeamNews(params: {
   }
 
   const fetchedAt = new Date().toISOString();
-  const query = `"${params.homeTeam}" "${params.awayTeam}" ${params.leagueName} team news injuries suspensions lineup rotation referee weather ${params.slateDate}`;
+  const query = `"${params.homeTeam}" "${params.awayTeam}" ${params.leagueName} team news injuries suspensions predicted starting XI lineup rotation key players form referee weather ${params.slateDate}`;
 
   try {
     const response = await fetch("https://api.tavily.com/search", {

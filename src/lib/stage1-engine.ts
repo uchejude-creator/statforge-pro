@@ -292,7 +292,7 @@ export async function runStage1SlateEvaluation(
         if (
           evaluated.edgePercent >= MIN_EDGE_PERCENT &&
           evaluated.decimalOdds >= 1.15 &&
-          evaluated.decimalOdds <= 2.2
+          evaluated.decimalOdds <= 2.6
         ) {
           evaluatedLegs.push({
             fixtureId: fixture.fixture.id,

@@ -10,6 +10,7 @@ import {
   Gauge,
   RefreshCw,
 } from "lucide-react";
+import { AlternativePicksPanel } from "@/components/AlternativePicksPanel";
 import { useMockMode } from "@/components/MockModeProvider";
 import { OddsCalculator } from "@/components/OddsCalculator";
 import { PickCard } from "@/components/PickCard";
@@ -31,6 +32,7 @@ export function DashboardClient() {
   const [hasLoadedLive, setHasLoadedLive] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [calcOverrideOdds, setCalcOverrideOdds] = useState<number | null>(null);
 
   const fetchLiveData = useCallback(async () => {
     try {
@@ -111,8 +113,9 @@ export function DashboardClient() {
     ? Math.min(100, Math.round((budget.requestsUsed / budget.dailyLimit) * 100))
     : 0;
 
-  const leg1Odds = activePick?.legs[0]?.decimalOdds ?? 1.36;
+  const leg1Odds = calcOverrideOdds ?? activePick?.legs[0]?.decimalOdds ?? 1.36;
   const leg2Odds = activePick?.legs[1]?.decimalOdds ?? 1.38;
+  const alternatives = activePick?.alternatives ?? [];
 
   return (
     <div className="mx-auto w-full max-w-5xl space-y-6 px-4 py-6 sm:py-8">
@@ -205,50 +208,60 @@ export function DashboardClient() {
         </div>
       )}
 
-      {/* Main Daily Pick Card */}
-      {loading ? (
-        <div className="rounded-2xl border border-slate-800 bg-[#111827] p-8 text-center text-sm text-slate-400">
-          Loading verified daily slate…
-        </div>
-      ) : activePick ? (
-        <PickCard pick={activePick} />
-      ) : (
-        <section className="rounded-2xl border border-slate-800 bg-[#111827] p-6 text-center sm:p-8">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-slate-400">
-            <Database className="h-5 w-5" />
-          </div>
-          <h2 className="mt-4 text-lg font-bold text-white">
-            Data unavailable for {slateDate}
-          </h2>
-          <p className="mx-auto mt-2 max-w-lg text-sm text-slate-400">
-            {liveData && !liveData.supabaseConfigured
-              ? "Live Mode requires SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, API_FOOTBALL_KEY, and TAVILY_API_KEY configured on the server. Zero placeholder picks are shown in Live Mode."
-              : "No verified pick has been generated yet for today's slate. The scheduled cron runs daily at 06:00 WAT (05:00 UTC)."}
-          </p>
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => setMockMode(true)}
-              className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
-            >
-              Preview with Mock Mode
-            </button>
-            <Link
-              href="/results"
-              className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
-            >
-              View Results Tracker
-            </Link>
-          </div>
-        </section>
-      )}
+      {/* Main Pick Card + Alternative Single Picks Side Rail */}
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(290px,1fr)]">
+        <div className="space-y-6">
+          {loading ? (
+            <div className="rounded-2xl border border-slate-800 bg-[#111827] p-8 text-center text-sm text-slate-400">
+              Loading verified daily slate…
+            </div>
+          ) : activePick ? (
+            <PickCard pick={activePick} />
+          ) : (
+            <section className="rounded-2xl border border-slate-800 bg-[#111827] p-6 text-center sm:p-8">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-slate-400">
+                <Database className="h-5 w-5" />
+              </div>
+              <h2 className="mt-4 text-lg font-bold text-white">
+                Data unavailable for {slateDate}
+              </h2>
+              <p className="mx-auto mt-2 max-w-lg text-sm text-slate-400">
+                {liveData && !liveData.supabaseConfigured
+                  ? "Live Mode requires SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, API_FOOTBALL_KEY, and TAVILY_API_KEY configured on the server. Zero placeholder picks are shown in Live Mode."
+                  : "No verified pick has been generated yet for today's slate. The scheduled cron runs daily at 06:00 WAT (05:00 UTC)."}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setMockMode(true)}
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+                >
+                  Preview with Mock Mode
+                </button>
+                <Link
+                  href="/results"
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+                >
+                  View Results Tracker
+                </Link>
+              </div>
+            </section>
+          )}
 
-      {/* Interactive 2-Leg Combined Odds Calculator */}
-      <OddsCalculator
-        key={`${leg1Odds}-${leg2Odds}`}
-        initialLeg1Odds={leg1Odds}
-        initialLeg2Odds={leg2Odds}
-      />
+          {/* Interactive 2-Leg Combined Odds Calculator */}
+          <OddsCalculator
+            key={`${leg1Odds}-${leg2Odds}`}
+            initialLeg1Odds={leg1Odds}
+            initialLeg2Odds={leg2Odds}
+          />
+        </div>
+
+        {/* Secondary Side Rail: Individual Alternative Single Picks */}
+        <AlternativePicksPanel
+          alternatives={alternatives}
+          onLoadOdds={(odds) => setCalcOverrideOdds(odds)}
+        />
+      </div>
     </div>
   );
 }

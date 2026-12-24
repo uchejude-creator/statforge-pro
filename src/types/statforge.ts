@@ -90,6 +90,7 @@ export interface DailyPickCard {
   clvOdds: number | null;
   clvPercent: number | null;
   summaryNote: string | null;
+  alternatives?: PickLeg[];
   isMock: boolean;
   generatedAt: string; // ISO-8601 UTC timestamp
 }

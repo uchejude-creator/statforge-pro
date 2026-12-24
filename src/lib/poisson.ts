@@ -511,3 +511,46 @@ export function selectOptimalDailyPick(params: {
     generatedAt,
   };
 }
+
+/**
+ * Selects up to `maxAlternatives` secondary verified picks from DIFFERENT matches
+ * than the Main Pick so the user can view alternative games & varied odds on the side
+ * without polluting the primary tracked pick card or consuming extra API quota.
+ */
+export function selectAlternativePicks(params: {
+  candidates: PickLeg[];
+  mainPickLegs: PickLeg[];
+  maxAlternatives?: number;
+}): PickLeg[] {
+  const maxAlternatives = params.maxAlternatives ?? 4;
+  const usedFixtureIds = new Set(params.mainPickLegs.map((l) => l.fixtureId));
+
+  const eligible = params.candidates
+    .filter(
+      (leg) =>
+        !usedFixtureIds.has(leg.fixtureId) &&
+        leg.edgePercent >= MIN_EDGE_PERCENT &&
+        leg.modelProb >= 0.5 &&
+        !leg.bttsDowngraded &&
+        leg.newsStatus !== "unverified_caution"
+    )
+    .sort(
+      (a, b) =>
+        b.modelProb * 55 +
+        b.edgePercent * 2.2 +
+        b.confidenceScore * 0.25 -
+        (a.modelProb * 55 + a.edgePercent * 2.2 + a.confidenceScore * 0.25)
+    );
+
+  // Pick at most 1 best market per distinct fixture so alternatives show diverse matches
+  const seenFixtures = new Set<number>();
+  const alternatives: PickLeg[] = [];
+  for (const leg of eligible) {
+    if (seenFixtures.has(leg.fixtureId)) continue;
+    seenFixtures.add(leg.fixtureId);
+    alternatives.push(leg);
+    if (alternatives.length >= maxAlternatives) break;
+  }
+
+  return alternatives;
+}

@@ -1,4 +1,4 @@
-import { selectOptimalDailyPick } from "@/lib/poisson";
+import { selectAlternativePicks, selectOptimalDailyPick } from "@/lib/poisson";
 import { runStage1SlateEvaluation, type Stage1Finalist } from "@/lib/stage1-engine";
 import { getSupabaseAdmin, isSupabaseConfigured } from "@/lib/supabase";
 import { searchFixtureTeamNews } from "@/lib/tavily";
@@ -43,6 +43,7 @@ export async function saveDailyPickToSupabase(
         clv_odds: card.clvOdds,
         clv_percent: card.clvPercent,
         summary_note: card.summaryNote,
+        alternative_picks: card.alternatives ?? [],
         is_mock: card.isMock,
         updated_at: new Date().toISOString(),
       },
@@ -200,6 +201,9 @@ export async function loadPersistedPicksFromSupabase(
           ? Number(row.clv_percent)
           : null,
       summaryNote: row.summary_note ? String(row.summary_note) : null,
+      alternatives: Array.isArray(row.alternative_picks)
+        ? (row.alternative_picks as PickLeg[])
+        : [],
       isMock: Boolean(row.is_mock),
       generatedAt: String(row.updated_at ?? row.created_at),
     };
@@ -252,6 +256,13 @@ export async function runFullDailyPipeline(
     slateDate,
     candidates: enrichedLegs,
     isMock: false,
+  });
+
+  // Secondary alternative verified picks from other fixtures (zero extra API quota)
+  pickCard.alternatives = selectAlternativePicks({
+    candidates: enrichedLegs,
+    mainPickLegs: pickCard.legs,
+    maxAlternatives: 4,
   });
 
   let persistedToSupabase = false;

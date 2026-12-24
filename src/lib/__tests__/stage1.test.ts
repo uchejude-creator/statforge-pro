@@ -8,6 +8,7 @@ import {
   evaluateMarketCandidate,
   removeVigDoubleChance,
   removeVigMutuallyExclusive,
+  selectAlternativePicks,
   selectOptimalDailyPick,
 } from "../poisson.ts";
 import { settleDailyPick, settlePickLeg } from "../settlement.ts";
@@ -227,4 +228,52 @@ test("DNB / AH 0 draw settles as push_void and counts as 1.00 odds in a 2-leg co
 
   assert.equal(comboSettlement.status, "won");
   assert.equal(comboSettlement.settledOdds, 1.32);
+});
+
+test("selectAlternativePicks returns distinct single matches excluding main pick fixtures", () => {
+  const baseLeg = (fixtureId: number, decimalOdds: number, overrides: Partial<PickLeg> = {}): PickLeg => ({
+    fixtureId,
+    leagueId: 39,
+    leagueName: "League",
+    leagueCountry: "Country",
+    kickoffUtc: "2026-12-24T18:00:00Z",
+    homeTeam: `Home ${fixtureId}`,
+    awayTeam: `Away ${fixtureId}`,
+    marketCode: "DNB_HOME",
+    marketLabel: "Draw No Bet — Home",
+    decimalOdds,
+    rawImpliedProb: 1 / decimalOdds,
+    fairImpliedProb: 0.55,
+    modelProb: 0.64,
+    edgePercent: 9.0,
+    confidenceScore: 80,
+    expectedHomeGoals: 1.8,
+    expectedAwayGoals: 0.9,
+    h2h: { meetingsCount: 3, bttsCount: 1, bttsRate: 33.3, insufficient: false, recentScores: [] },
+    bttsDowngraded: false,
+    newsStatus: "verified",
+    newsNotes: [],
+    legStatus: "pending",
+    finalHomeGoals: null,
+    finalAwayGoals: null,
+    ...overrides,
+  });
+
+  const mainLeg = baseLeg(100, 1.6);
+  const alt1 = baseLeg(200, 1.54);
+  const alt1DuplicateFixture = baseLeg(200, 1.9, { marketCode: "UNDER_2_5" });
+  const alt2 = baseLeg(300, 1.98);
+  const droppedCaution = baseLeg(400, 1.75, { newsStatus: "unverified_caution" });
+
+  const alternatives = selectAlternativePicks({
+    candidates: [mainLeg, alt1, alt1DuplicateFixture, alt2, droppedCaution],
+    mainPickLegs: [mainLeg],
+    maxAlternatives: 4,
+  });
+
+  assert.equal(alternatives.length, 2);
+  assert.deepEqual(
+    alternatives.map((a) => a.fixtureId),
+    [200, 300]
+  );
 });
