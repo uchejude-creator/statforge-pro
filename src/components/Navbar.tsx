@@ -7,7 +7,7 @@ import { useMockMode } from "@/components/MockModeProvider";
 
 export function Navbar() {
   const pathname = usePathname();
-  const { mockMode, toggleMockMode } = useMockMode();
+  const { mockMode, setMockMode } = useMockMode();
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#090d16]/95 backdrop-blur">
@@ -53,24 +53,47 @@ export function Navbar() {
           </nav>
         </div>
 
-        {/* Explicit Mock Mode Toggle */}
-        <button
-          type="button"
-          onClick={toggleMockMode}
-          aria-pressed={mockMode}
-          className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
-            mockMode
-              ? "border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-              : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600 hover:text-white"
-          }`}
+        {/* Explicit Two-Button Live / Mock Mode Switch */}
+        <div
+          role="group"
+          aria-label="Data mode"
+          className="inline-flex items-center rounded-full border border-slate-700 bg-slate-900 p-0.5 text-xs font-semibold"
         >
-          <span
-            className={`h-2 w-2 rounded-full ${
-              mockMode ? "bg-amber-400 animate-pulse" : "bg-emerald-400"
+          <button
+            type="button"
+            onClick={() => setMockMode(false)}
+            aria-pressed={!mockMode}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 transition ${
+              !mockMode
+                ? "bg-emerald-500/20 text-emerald-300 shadow-sm"
+                : "text-slate-400 hover:text-slate-200"
             }`}
-          />
-          <span>{mockMode ? "Mock Mode: ON" : "Live Mode"}</span>
-        </button>
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                !mockMode ? "bg-emerald-400" : "bg-slate-600"
+              }`}
+            />
+            <span>Live</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMockMode(true)}
+            aria-pressed={mockMode}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 transition ${
+              mockMode
+                ? "bg-amber-500/25 text-amber-200 shadow-sm"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                mockMode ? "bg-amber-400 animate-pulse" : "bg-slate-600"
+              }`}
+            />
+            <span>Mock</span>
+          </button>
+        </div>
       </div>
 
       {/* Prominent Mock Mode Warning Banner */}
