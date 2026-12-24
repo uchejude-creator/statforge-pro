@@ -60,11 +60,11 @@ begin
     return;
   end if;
 
-  update public.api_budget_log
-  set requests_used = requests_used + 1,
+  update public.api_budget_log as b
+  set requests_used = b.requests_used + 1,
       updated_at = now()
-  where budget_date = p_date
-  returning api_budget_log.requests_used, api_budget_log.daily_limit
+  where b.budget_date = p_date
+  returning b.requests_used, b.daily_limit
     into v_used, v_limit;
 
   return query select true, v_used, v_limit;
