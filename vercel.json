@@ -4,6 +4,10 @@
     {
       "path": "/api/cron/daily-slate",
       "schedule": "0 5 * * *"
+    },
+    {
+      "path": "/api/results/refresh",
+      "schedule": "0 22 * * *"
     }
   ]
 }

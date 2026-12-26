@@ -27,11 +27,23 @@ interface RawFixtureScore {
   };
 }
 
+function isAuthorizedCron(request: NextRequest): boolean {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) {
+    return true;
+  }
+  const authHeader = request.headers.get("authorization");
+  return authHeader === `Bearer ${cronSecret}`;
+}
+
 /**
- * Manual "Refresh Score" & optional CLV recorder.
- * Protects the 100 req/day API-Football quota by only querying pending fixture IDs on demand.
+ * Shared score settlement & optional CLV handler used by both:
+ * - POST /api/results/refresh (manual "Refresh Score" button on dashboard/results)
+ * - GET  /api/results/refresh (nightly 23:00 WAT / 22:00 UTC Vercel Cron auto-settlement)
+ * Protects the 100 req/day API-Football quota by only querying pending fixture IDs
+ * (0 API calls if everything is already settled).
  */
-export async function POST(request: NextRequest) {
+async function handleRefreshScores(body: { pickId?: string; clvOdds?: number }) {
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       {
@@ -41,13 +53,6 @@ export async function POST(request: NextRequest) {
       },
       { status: 503 }
     );
-  }
-
-  let body: { pickId?: string; clvOdds?: number } = {};
-  try {
-    body = (await request.json()) as { pickId?: string; clvOdds?: number };
-  } catch {
-    body = {};
   }
 
   const slateDate = getWatDateString();
@@ -260,4 +265,24 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+export async function POST(request: NextRequest) {
+  let body: { pickId?: string; clvOdds?: number } = {};
+  try {
+    body = (await request.json()) as { pickId?: string; clvOdds?: number };
+  } catch {
+    body = {};
+  }
+  return handleRefreshScores(body);
+}
+
+export async function GET(request: NextRequest) {
+  if (!isAuthorizedCron(request)) {
+    return NextResponse.json(
+      { ok: false, error: "Unauthorized cron trigger." },
+      { status: 401 }
+    );
+  }
+  return handleRefreshScores({});
 }
