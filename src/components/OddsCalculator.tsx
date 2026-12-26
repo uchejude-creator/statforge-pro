@@ -30,8 +30,8 @@ export function OddsCalculator({
       : null;
 
   const isWithinDisciplineBand =
-    combinedOdds !== null && combinedOdds >= 1.5 && combinedOdds <= 2.2;
-  const exceedsCap = combinedOdds !== null && combinedOdds > 2.2;
+    combinedOdds !== null && combinedOdds >= 2.0 && combinedOdds <= 3.0;
+  const exceedsCap = combinedOdds !== null && combinedOdds > 3.0;
   const rawImplied =
     combinedOdds && combinedOdds > 1 ? (1 / combinedOdds) * 100 : null;
   const projectedReturn =
@@ -49,7 +49,7 @@ export function OddsCalculator({
           </h2>
         </div>
         <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 font-mono text-[11px] text-slate-300">
-          Hard Cap: 1.50 – 2.20
+          Target Band: 2.00 – 3.00
         </span>
       </div>
 
@@ -157,17 +157,17 @@ export function OddsCalculator({
           {exceedsCap ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/15 px-3 py-1 font-medium text-rose-300">
               <AlertTriangle className="h-3.5 w-3.5" />
-              Exceeds 2.20 hard cap
+              Exceeds 3.00 hard cap
             </span>
           ) : isWithinDisciplineBand ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 font-medium text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Inside 1.50–2.20 target band
+              Inside 2.00–3.00 target band
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 font-medium text-amber-300">
               <AlertTriangle className="h-3.5 w-3.5" />
-              Below 1.50 minimum target
+              Below 2.00 minimum target
             </span>
           )}
         </div>

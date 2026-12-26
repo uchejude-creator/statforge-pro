@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getApiBudgetStatus } from "@/lib/api-football";
 import { loadPersistedPicksFromSupabase } from "@/lib/daily-pipeline";
-import { computeTrackerKPIs } from "@/lib/settlement";
+import {
+  computeAlternativeSinglesKPIs,
+  computeTrackerKPIs,
+} from "@/lib/settlement";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import { getWatDateString } from "@/lib/time";
 
@@ -18,6 +21,7 @@ export async function GET(request: NextRequest) {
     const todayPick =
       picks.find((p) => p.slateDate === slateDate) ?? null;
     const kpis = computeTrackerKPIs(picks);
+    const alternativeKpis = computeAlternativeSinglesKPIs(picks);
 
     return NextResponse.json({
       ok: true,
@@ -26,6 +30,7 @@ export async function GET(request: NextRequest) {
       todayPick,
       history: picks,
       kpis,
+      alternativeKpis,
       budget,
     });
   } catch (error) {

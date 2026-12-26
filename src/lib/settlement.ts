@@ -40,8 +40,12 @@ export function settlePickLeg(
       return totalGoals >= 2 ? "won" : "lost";
     case "UNDER_1_5":
       return totalGoals <= 1 ? "won" : "lost";
+    case "OVER_2_5":
+      return totalGoals >= 3 ? "won" : "lost";
     case "UNDER_2_5":
       return totalGoals <= 2 ? "won" : "lost";
+    case "BTTS_YES":
+      return homeGoals >= 1 && awayGoals >= 1 ? "won" : "lost";
   }
 }
 
@@ -160,5 +164,57 @@ export function computeTrackerKPIs(picks: DailyPickCard[]): TrackerKPIs {
     hitRatePercent,
     averageOdds,
     averageClvPercent,
+  };
+}
+
+/**
+ * Aggregates separate tracker KPIs strictly for Alternative Singles (kept distinct from Main Picks).
+ */
+export function computeAlternativeSinglesKPIs(
+  picks: DailyPickCard[]
+): TrackerKPIs {
+  const realPicks = picks.filter((p) => !p.isMock);
+
+  let won = 0;
+  let lost = 0;
+  let pushVoid = 0;
+  let pending = 0;
+  const oddsValues: number[] = [];
+
+  for (const pick of realPicks) {
+    for (const alt of pick.alternatives ?? []) {
+      if (alt.legStatus === "won") won++;
+      else if (alt.legStatus === "lost") lost++;
+      else if (alt.legStatus === "push_void") pushVoid++;
+      else pending++;
+
+      if (Number.isFinite(alt.decimalOdds) && alt.decimalOdds > 0) {
+        oddsValues.push(alt.legStatus === "push_void" ? 1.0 : alt.decimalOdds);
+      }
+    }
+  }
+
+  const decided = won + lost;
+  const hitRatePercent =
+    decided > 0 ? Number(((won / decided) * 100).toFixed(1)) : null;
+
+  const averageOdds =
+    oddsValues.length > 0
+      ? Number(
+          (
+            oddsValues.reduce((sum, v) => sum + v, 0) / oddsValues.length
+          ).toFixed(2)
+        )
+      : null;
+
+  return {
+    totalSettled: won + lost + pushVoid,
+    won,
+    lost,
+    pushVoid,
+    pending,
+    hitRatePercent,
+    averageOdds,
+    averageClvPercent: null,
   };
 }

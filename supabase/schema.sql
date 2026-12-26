@@ -109,7 +109,8 @@ create table if not exists public.pick_legs (
     market_code in (
       '1X', 'X2',
       'DNB_HOME', 'DNB_AWAY',
-      'OVER_1_5', 'UNDER_1_5', 'UNDER_2_5',
+      'OVER_1_5', 'UNDER_1_5', 'OVER_2_5', 'UNDER_2_5',
+      'BTTS_YES',
       'AH_0_HOME', 'AH_0_AWAY',
       'AH_MINUS_0_5_HOME', 'AH_MINUS_0_5_AWAY'
     )

@@ -324,7 +324,7 @@ export function PickCard({ pick }: { pick: DailyPickCard }) {
         <h2 className="mt-4 text-xl font-bold text-white">No pick today.</h2>
         <p className="mx-auto mt-2 max-w-lg text-sm text-slate-400">
           {pick.summaryNote ??
-            "No fixture or 2-leg combination qualified with a verified positive model edge inside the 1.50–2.20 odds discipline cap."}
+            "No fixture or 2-leg combination qualified with a verified positive model edge inside the 2.00–3.00 odds discipline band."}
         </p>
         <div className="mt-4 font-mono text-xs text-slate-500">
           Slate Date: {pick.slateDate} &bull; Generated{" "}
@@ -367,7 +367,7 @@ export function PickCard({ pick }: { pick: DailyPickCard }) {
             <div className="border-l border-slate-800 pl-3 text-[10px] text-slate-400">
               <div>Target Band</div>
               <div className="font-mono font-semibold text-slate-200">
-                1.50 – 2.20
+                2.00 – 3.00
               </div>
             </div>
           </div>

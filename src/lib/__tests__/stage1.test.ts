@@ -11,7 +11,11 @@ import {
   selectAlternativePicks,
   selectOptimalDailyPick,
 } from "../poisson.ts";
-import { settleDailyPick, settlePickLeg } from "../settlement.ts";
+import {
+  computeAlternativeSinglesKPIs,
+  settleDailyPick,
+  settlePickLeg,
+} from "../settlement.ts";
 import {
   parseFixtureOddsWithVigRemoval,
   parseLastTwoSeasonsH2H,
@@ -110,7 +114,7 @@ test("BTTS-heavy H2H automatically downgrades Under 2.5 picks", () => {
   assert.ok(evaluated.edgePercent < 0, "Haircut should erase marginal edge");
 });
 
-test("Combo selector rejects same-match legs, >2.20 odds, and stacked Under 2.5", () => {
+test("Combo selector enforces 2.00–3.00 odds band, rejects same-match legs & stacked Under 2.5, and allows Over 1.5 pairs", () => {
   const makeLeg = (overrides: Partial<PickLeg>): PickLeg => ({
     fixtureId: 100,
     leagueId: 39,
@@ -121,11 +125,11 @@ test("Combo selector rejects same-match legs, >2.20 odds, and stacked Under 2.5"
     awayTeam: "Away A",
     marketCode: "1X",
     marketLabel: "Double Chance — Home or Draw (1X)",
-    decimalOdds: 1.35,
-    rawImpliedProb: 0.7407,
-    fairImpliedProb: 0.71,
-    modelProb: 0.79,
-    edgePercent: 8.0,
+    decimalOdds: 1.45,
+    rawImpliedProb: 0.6897,
+    fairImpliedProb: 0.65,
+    modelProb: 0.74,
+    edgePercent: 9.0,
     confidenceScore: 84,
     expectedHomeGoals: 1.8,
     expectedAwayGoals: 0.8,
@@ -139,22 +143,22 @@ test("Combo selector rejects same-match legs, >2.20 odds, and stacked Under 2.5"
     ...overrides,
   });
 
-  const legA = makeLeg({ fixtureId: 101, decimalOdds: 1.35, marketCode: "1X" });
-  const legASame = makeLeg({ fixtureId: 101, decimalOdds: 1.4, marketCode: "OVER_1_5" });
-  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.38, marketCode: "OVER_1_5" });
-  const legTooHigh = makeLeg({ fixtureId: 103, decimalOdds: 1.75, marketCode: "DNB_HOME" });
+  const legA = makeLeg({ fixtureId: 101, decimalOdds: 1.45, marketCode: "1X" });
+  const legASame = makeLeg({ fixtureId: 101, decimalOdds: 1.5, marketCode: "OVER_1_5" });
+  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.52, marketCode: "OVER_1_5" });
+  const legTooHigh = makeLeg({ fixtureId: 103, decimalOdds: 2.2, marketCode: "DNB_HOME" });
 
   assert.equal(areLegsCombinable(legA, legASame), false, "Cannot pair same match");
-  assert.equal(areLegsCombinable(legA, legTooHigh), false, "1.35 * 1.75 = 2.3625 > 2.20");
-  assert.equal(areLegsCombinable(legA, legB), true, "1.35 * 1.38 = 1.863 is valid");
+  assert.equal(areLegsCombinable(legA, legTooHigh), false, "1.45 * 2.20 = 3.19 > 3.00");
+  assert.equal(areLegsCombinable(legA, legB), true, "1.45 * 1.52 = 2.204 is in 2.00–3.00");
 
-  const u25A = makeLeg({ fixtureId: 201, decimalOdds: 1.35, marketCode: "UNDER_2_5" });
-  const u25B = makeLeg({ fixtureId: 202, decimalOdds: 1.35, marketCode: "UNDER_2_5" });
+  const u25A = makeLeg({ fixtureId: 201, decimalOdds: 1.5, marketCode: "UNDER_2_5" });
+  const u25B = makeLeg({ fixtureId: 202, decimalOdds: 1.5, marketCode: "UNDER_2_5" });
   assert.equal(areLegsCombinable(u25A, u25B), false, "Must not stack two Under 2.5 legs");
 
-  const o15A = makeLeg({ fixtureId: 203, decimalOdds: 1.25, marketCode: "OVER_1_5" });
-  const o15B = makeLeg({ fixtureId: 204, decimalOdds: 1.25, marketCode: "OVER_1_5" });
-  assert.equal(areLegsCombinable(o15A, o15B), false, "Must not stack two Over 1.5 legs");
+  const o15A = makeLeg({ fixtureId: 203, decimalOdds: 1.45, marketCode: "OVER_1_5" });
+  const o15B = makeLeg({ fixtureId: 204, decimalOdds: 1.45, marketCode: "OVER_1_5" });
+  assert.equal(areLegsCombinable(o15A, o15B), true, "Allows Over 1.5 pair when safest inside 2.00–3.00");
 
   const pick = selectOptimalDailyPick({
     slateDate: "2026-12-24",
@@ -163,11 +167,11 @@ test("Combo selector rejects same-match legs, >2.20 odds, and stacked Under 2.5"
   });
   assert.equal(pick.pickType, "combo");
   assert.equal(pick.legs.length, 2);
-  assert.ok(pick.combinedOdds !== null && pick.combinedOdds >= 1.5 && pick.combinedOdds <= 2.2);
+  assert.ok(pick.combinedOdds !== null && pick.combinedOdds >= 2.0 && pick.combinedOdds <= 3.0);
 
   const noPick = selectOptimalDailyPick({
     slateDate: "2026-12-24",
-    candidates: [makeLeg({ fixtureId: 301, decimalOdds: 1.8, edgePercent: -1.5 })],
+    candidates: [makeLeg({ fixtureId: 301, decimalOdds: 2.1, edgePercent: -1.5 })],
     isMock: true,
   });
   assert.equal(noPick.pickType, "no_pick");
@@ -356,4 +360,86 @@ test("Odds parser maps bet.id=2 Home/Away to DNB and ignores bet.id=13 First Hal
   const dnbHome = quotes.find((q) => q.marketCode === "DNB_HOME");
   assert.ok(dnbHome);
   assert.equal(dnbHome.decimalOdds, 1.53);
+});
+
+test("BTTS (GG), Over 2.5 settlement and separate Alternative Singles KPI tracking work cleanly", () => {
+  assert.equal(settlePickLeg("BTTS_YES", 2, 1), "won");
+  assert.equal(settlePickLeg("BTTS_YES", 2, 0), "lost");
+  assert.equal(settlePickLeg("OVER_2_5", 2, 1), "won");
+  assert.equal(settlePickLeg("OVER_2_5", 1, 1), "lost");
+
+  const altKpis = computeAlternativeSinglesKPIs([
+    {
+      slateDate: "2026-12-26",
+      pickType: "combo",
+      legs: [],
+      combinedOdds: 2.25,
+      settledOdds: null,
+      status: "pending",
+      clvOdds: null,
+      clvPercent: null,
+      summaryNote: null,
+      isMock: false,
+      generatedAt: "2026-12-26T06:00:00Z",
+      alternatives: [
+        {
+          fixtureId: 10,
+          leagueId: 39,
+          leagueName: "PL",
+          leagueCountry: "England",
+          kickoffUtc: "",
+          homeTeam: "A",
+          awayTeam: "B",
+          marketCode: "BTTS_YES",
+          marketLabel: "Both Teams to Score (GG)",
+          decimalOdds: 1.8,
+          rawImpliedProb: 0.55,
+          fairImpliedProb: 0.52,
+          modelProb: 0.6,
+          edgePercent: 8,
+          confidenceScore: 78,
+          expectedHomeGoals: 1.5,
+          expectedAwayGoals: 1.3,
+          h2h: { meetingsCount: 2, bttsCount: 2, bttsRate: 100, insufficient: false, recentScores: [] },
+          bttsDowngraded: false,
+          newsStatus: "verified",
+          newsNotes: [],
+          legStatus: "won",
+          finalHomeGoals: 2,
+          finalAwayGoals: 1,
+        },
+        {
+          fixtureId: 11,
+          leagueId: 39,
+          leagueName: "PL",
+          leagueCountry: "England",
+          kickoffUtc: "",
+          homeTeam: "C",
+          awayTeam: "D",
+          marketCode: "OVER_2_5",
+          marketLabel: "Over 2.5 Goals",
+          decimalOdds: 2.0,
+          rawImpliedProb: 0.5,
+          fairImpliedProb: 0.48,
+          modelProb: 0.55,
+          edgePercent: 7,
+          confidenceScore: 74,
+          expectedHomeGoals: 1.7,
+          expectedAwayGoals: 1.4,
+          h2h: { meetingsCount: 2, bttsCount: 1, bttsRate: 50, insufficient: false, recentScores: [] },
+          bttsDowngraded: false,
+          newsStatus: "verified",
+          newsNotes: [],
+          legStatus: "lost",
+          finalHomeGoals: 1,
+          finalAwayGoals: 0,
+        },
+      ],
+    },
+  ]);
+
+  assert.equal(altKpis.won, 1);
+  assert.equal(altKpis.lost, 1);
+  assert.equal(altKpis.hitRatePercent, 50);
+  assert.equal(altKpis.averageOdds, 1.9);
 });

@@ -8,6 +8,7 @@ import {
 import { loadPersistedPicksFromSupabase } from "@/lib/daily-pipeline";
 import {
   calculateClvPercent,
+  computeAlternativeSinglesKPIs,
   computeTrackerKPIs,
   settleDailyPick,
   settlePickLeg,
@@ -82,83 +83,147 @@ export async function POST(request: NextRequest) {
         checkedFixtures: 0,
         history: picks,
         kpis: computeTrackerKPIs(picks),
+        alternativeKpis: computeAlternativeSinglesKPIs(picks),
         budget: await getApiBudgetStatus(slateDate),
       });
     }
 
     const picks = await loadPersistedPicksFromSupabase(30);
-    const pendingPicks = picks.filter(
-      (p) =>
-        p.status === "pending" &&
-        p.pickType !== "no_pick" &&
-        (!body.pickId || p.id === body.pickId)
-    );
+    const picksWithPendingWork = picks.filter((p) => {
+      if (body.pickId && p.id !== body.pickId) return false;
+      const hasPendingMain = p.status === "pending" && p.pickType !== "no_pick";
+      const hasPendingAlts = (p.alternatives ?? []).some(
+        (alt) => alt.legStatus === "pending"
+      );
+      return hasPendingMain || hasPendingAlts;
+    });
 
     let checkedFixtures = 0;
+    const scoreCacheThisRequest = new Map<number, RawFixtureScore | null>();
 
-    for (const pick of pendingPicks) {
-      const updatedLegs = [];
-
-      for (const leg of pick.legs) {
-        if (leg.legStatus !== "pending") {
-          updatedLegs.push(leg);
-          continue;
-        }
-
-        const scoreRes = await fetchFixtureScore(leg.fixtureId, slateDate);
+    const getFinishedScore = async (
+      fixtureId: number
+    ): Promise<{ homeGoals: number; awayGoals: number } | null> => {
+      let raw: RawFixtureScore | null;
+      if (scoreCacheThisRequest.has(fixtureId)) {
+        raw = scoreCacheThisRequest.get(fixtureId) ?? null;
+      } else {
+        const scoreRes = await fetchFixtureScore(fixtureId, slateDate);
         checkedFixtures++;
-        const raw = (
+        raw = (
           Array.isArray(scoreRes.data) ? scoreRes.data[0] : null
         ) as RawFixtureScore | null;
+        scoreCacheThisRequest.set(fixtureId, raw);
+      }
 
-        const statusShort = raw?.fixture?.status?.short;
-        const homeGoals = raw?.goals?.home;
-        const awayGoals = raw?.goals?.away;
+      const statusShort = raw?.fixture?.status?.short;
+      const homeGoals = raw?.goals?.home;
+      const awayGoals = raw?.goals?.away;
+      if (
+        (statusShort === "FT" || statusShort === "AET" || statusShort === "PEN") &&
+        typeof homeGoals === "number" &&
+        typeof awayGoals === "number"
+      ) {
+        return { homeGoals, awayGoals };
+      }
+      return null;
+    };
 
-        if (
-          (statusShort === "FT" || statusShort === "AET" || statusShort === "PEN") &&
-          typeof homeGoals === "number" &&
-          typeof awayGoals === "number"
-        ) {
-          const settledLegStatus = settlePickLeg(
-            leg.marketCode,
-            homeGoals,
-            awayGoals
-          );
+    for (const pick of picksWithPendingWork) {
+      // 1. Settle Main Pick legs
+      if (pick.status === "pending" && pick.pickType !== "no_pick") {
+        const updatedLegs = [];
 
-          if (leg.id) {
-            await supabase
-              .from("pick_legs")
-              .update({
-                leg_status: settledLegStatus,
-                final_home_goals: homeGoals,
-                final_away_goals: awayGoals,
-                updated_at: new Date().toISOString(),
-              })
-              .eq("id", leg.id);
+        for (const leg of pick.legs) {
+          if (leg.legStatus !== "pending") {
+            updatedLegs.push(leg);
+            continue;
           }
 
-          updatedLegs.push({
-            ...leg,
-            legStatus: settledLegStatus,
-            finalHomeGoals: homeGoals,
-            finalAwayGoals: awayGoals,
-          });
-        } else {
-          updatedLegs.push(leg);
+          const score = await getFinishedScore(leg.fixtureId);
+          if (score) {
+            const settledLegStatus = settlePickLeg(
+              leg.marketCode,
+              score.homeGoals,
+              score.awayGoals
+            );
+
+            if (leg.id) {
+              await supabase
+                .from("pick_legs")
+                .update({
+                  leg_status: settledLegStatus,
+                  final_home_goals: score.homeGoals,
+                  final_away_goals: score.awayGoals,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", leg.id);
+            }
+
+            updatedLegs.push({
+              ...leg,
+              legStatus: settledLegStatus,
+              finalHomeGoals: score.homeGoals,
+              finalAwayGoals: score.awayGoals,
+            });
+          } else {
+            updatedLegs.push(leg);
+          }
+        }
+
+        const settledPick = settleDailyPick(updatedLegs);
+        if (pick.id) {
+          await supabase
+            .from("daily_picks")
+            .update({
+              status: settledPick.status,
+              settled_odds: settledPick.settledOdds,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", pick.id);
         }
       }
 
-      const settledPick = settleDailyPick(updatedLegs);
-      if (pick.id) {
-        await supabase
-          .from("daily_picks")
-          .update({
-            status: settledPick.status,
-            settled_odds: settledPick.settledOdds,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", pick.id);
+      // 2. Settle Alternative Singles independently & persist back to alternative_picks
+      const existingAlts = pick.alternatives ?? [];
+      if (existingAlts.some((alt) => alt.legStatus === "pending")) {
+        let altChanged = false;
+        const updatedAlts = [];
+
+        for (const alt of existingAlts) {
+          if (alt.legStatus !== "pending") {
+            updatedAlts.push(alt);
+            continue;
+          }
+
+          const score = await getFinishedScore(alt.fixtureId);
+          if (score) {
+            altChanged = true;
+            const settledAltStatus = settlePickLeg(
+              alt.marketCode,
+              score.homeGoals,
+              score.awayGoals
+            );
+            updatedAlts.push({
+              ...alt,
+              legStatus: settledAltStatus,
+              finalHomeGoals: score.homeGoals,
+              finalAwayGoals: score.awayGoals,
+            });
+          } else {
+            updatedAlts.push(alt);
+          }
+        }
+
+        if (altChanged && pick.id) {
+          await supabase
+            .from("daily_picks")
+            .update({
+              alternative_picks: updatedAlts,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", pick.id);
+        }
       }
     }
 
@@ -168,6 +233,7 @@ export async function POST(request: NextRequest) {
       checkedFixtures,
       history: refreshedPicks,
       kpis: computeTrackerKPIs(refreshedPicks),
+      alternativeKpis: computeAlternativeSinglesKPIs(refreshedPicks),
       budget: await getApiBudgetStatus(slateDate),
     });
   } catch (error) {

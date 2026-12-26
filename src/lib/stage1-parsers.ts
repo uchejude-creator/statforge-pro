@@ -357,6 +357,18 @@ export function parseFixtureOddsWithVigRemoval(
         }
       }
 
+      // Match Winner (1X2): Straight Home Win / Away Win (equivalent to AH -0.5)
+      if (bet.id === 1 || name === "match winner") {
+        const oHome = valMap.get("home");
+        const oDraw = valMap.get("draw");
+        const oAway = valMap.get("away");
+        if (oHome && oDraw && oAway) {
+          const [fH, , fA] = removeVigMutuallyExclusive([oHome, oDraw, oAway]);
+          pushQuote("AH_MINUS_0_5_HOME", oHome, fH);
+          pushQuote("AH_MINUS_0_5_AWAY", oAway, fA);
+        }
+      }
+
       if (bet.id === 12 || name === "double chance") {
         const o1X = valMap.get("home/draw");
         const o12 = valMap.get("home/away");
@@ -395,8 +407,19 @@ export function parseFixtureOddsWithVigRemoval(
         const oOver25 = valMap.get("over 2.5");
         const oUnder25 = valMap.get("under 2.5");
         if (oOver25 && oUnder25) {
-          const [, fU25] = removeVigMutuallyExclusive([oOver25, oUnder25]);
+          const [fO25, fU25] = removeVigMutuallyExclusive([oOver25, oUnder25]);
+          pushQuote("OVER_2_5", oOver25, fO25);
           pushQuote("UNDER_2_5", oUnder25, fU25);
+        }
+      }
+
+      // Both Teams to Score (GG)
+      if (bet.id === 8 || name === "both teams score") {
+        const oYes = valMap.get("yes");
+        const oNo = valMap.get("no");
+        if (oYes && oNo) {
+          const [fYes] = removeVigMutuallyExclusive([oYes, oNo]);
+          pushQuote("BTTS_YES", oYes, fYes);
         }
       }
 

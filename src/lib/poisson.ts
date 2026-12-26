@@ -5,8 +5,8 @@ import type {
   PickLeg,
 } from "@/types/statforge";
 
-export const MIN_TARGET_ODDS = 1.5;
-export const MAX_TARGET_ODDS = 2.2;
+export const MIN_TARGET_ODDS = 2.0;
+export const MAX_TARGET_ODDS = 3.0;
 export const MIN_EDGE_PERCENT = 2.0; // Minimum positive edge after vig removal
 export const BTTS_DOWNGRADE_THRESHOLD = 60; // >= 60% H2H BTTS downgrades Under 2.5
 
@@ -17,11 +17,13 @@ export const MARKET_LABELS: Record<MarketCode, string> = {
   DNB_AWAY: "Draw No Bet — Away",
   OVER_1_5: "Over 1.5 Goals",
   UNDER_1_5: "Under 1.5 Goals",
+  OVER_2_5: "Over 2.5 Goals",
   UNDER_2_5: "Under 2.5 Goals",
+  BTTS_YES: "Both Teams to Score (GG)",
   AH_0_HOME: "Asian Handicap 0 — Home",
   AH_0_AWAY: "Asian Handicap 0 — Away",
-  AH_MINUS_0_5_HOME: "Asian Handicap -0.5 — Home",
-  AH_MINUS_0_5_AWAY: "Asian Handicap -0.5 — Away",
+  AH_MINUS_0_5_HOME: "Home Win / AH -0.5",
+  AH_MINUS_0_5_AWAY: "Away Win / AH -0.5",
 };
 
 export interface TeamStatsInput {
@@ -201,7 +203,9 @@ export function calculateMarketProbabilities(
   let pAwayWin = 0;
   let pOver15 = 0;
   let pUnder15 = 0;
+  let pOver25 = 0;
   let pUnder25 = 0;
+  let pBttsYes = 0;
 
   for (let h = 0; h < matrix.length; h++) {
     for (let a = 0; a < matrix[h].length; a++) {
@@ -214,7 +218,10 @@ export function calculateMarketProbabilities(
       if (total >= 2) pOver15 += p;
       else pUnder15 += p;
 
-      if (total <= 2) pUnder25 += p;
+      if (total >= 3) pOver25 += p;
+      else pUnder25 += p;
+
+      if (h >= 1 && a >= 1) pBttsYes += p;
     }
   }
 
@@ -229,7 +236,9 @@ export function calculateMarketProbabilities(
     DNB_AWAY: pDnbAway,
     OVER_1_5: pOver15,
     UNDER_1_5: pUnder15,
+    OVER_2_5: pOver25,
     UNDER_2_5: pUnder25,
+    BTTS_YES: pBttsYes,
     AH_0_HOME: pDnbHome,
     AH_0_AWAY: pDnbAway,
     AH_MINUS_0_5_HOME: pHomeWin,
@@ -377,9 +386,9 @@ export function areLegsCombinable(legA: PickLeg, legB: PickLeg): boolean {
     return false;
   }
 
-  // Never blindly stack identical goal-script markets (Over 1.5 + Over 1.5, Under 2.5 + Under 2.5, Under 1.5 + Under 1.5)
+  // Never blindly stack identical low-scoring suppression scripts (Under 2.5 + Under 2.5 or Under 1.5 + Under 1.5).
+  // Two Over 1.5 legs from different matches ARE allowed when they genuinely represent the safest 2.00–3.00 combo.
   if (
-    (legA.marketCode === "OVER_1_5" && legB.marketCode === "OVER_1_5") ||
     (legA.marketCode === "UNDER_2_5" && legB.marketCode === "UNDER_2_5") ||
     (legA.marketCode === "UNDER_1_5" && legB.marketCode === "UNDER_1_5")
   ) {
@@ -410,7 +419,7 @@ export function selectOptimalDailyPick(params: {
   const qualified = params.candidates.filter(
     (leg) =>
       leg.edgePercent >= MIN_EDGE_PERCENT &&
-      leg.modelProb >= 0.52 &&
+      leg.modelProb >= 0.46 &&
       !leg.bttsDowngraded &&
       leg.newsStatus !== "unverified_caution"
   );
@@ -484,7 +493,7 @@ export function selectOptimalDailyPick(params: {
       clvOdds: null,
       clvPercent: null,
       summaryNote:
-        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 1.50–2.20 odds.",
+        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 2.00–3.00 odds.",
       isMock: params.isMock,
       generatedAt,
     };

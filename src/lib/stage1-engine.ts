@@ -87,8 +87,8 @@ function buildFinalistFromEvaluation(params: {
 
     if (
       evaluated.edgePercent >= MIN_EDGE_PERCENT &&
-      evaluated.decimalOdds >= 1.15 &&
-      evaluated.decimalOdds <= 2.6
+      evaluated.decimalOdds >= 1.2 &&
+      evaluated.decimalOdds <= 3.0
     ) {
       evaluatedLegs.push({
         fixtureId: fixture.fixture.id,
@@ -170,9 +170,9 @@ function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): {
   let goalsScore = 0;
 
   for (const q of quotes) {
-    if (q.decimalOdds < 1.2 || q.decimalOdds > 2.2) continue;
+    if (q.decimalOdds < 1.25 || q.decimalOdds > 3.0) continue;
     const sweetSpotBonus =
-      q.decimalOdds >= 1.28 && q.decimalOdds <= 2.0 ? 0.05 : 0;
+      q.decimalOdds >= 1.38 && q.decimalOdds <= 2.4 ? 0.05 : 0;
     const score = q.fairImpliedProb + sweetSpotBonus;
 
     if (OUTCOME_MARKETS.has(q.marketCode)) {

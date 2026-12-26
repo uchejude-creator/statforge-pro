@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clock,
   Database,
+  Layers,
   MinusCircle,
   RefreshCw,
   TrendingUp,
@@ -12,9 +13,11 @@ import {
 } from "lucide-react";
 import { useMockMode } from "@/components/MockModeProvider";
 import { MOCK_HISTORY, MOCK_KPIS } from "@/lib/mock-data";
+import { computeAlternativeSinglesKPIs } from "@/lib/settlement";
 import { formatWatKickoff } from "@/lib/time";
 import type {
   DailyPickCard,
+  PickLeg,
   SettlementStatus,
   TrackerKPIs,
 } from "@/types/statforge";
@@ -24,6 +27,7 @@ interface LiveResultsPayload {
   supabaseConfigured: boolean;
   history: DailyPickCard[];
   kpis: TrackerKPIs;
+  alternativeKpis?: TrackerKPIs;
 }
 
 const EMPTY_KPIS: TrackerKPIs = {
@@ -176,6 +180,25 @@ export function ResultsTrackerClient() {
     ? MOCK_HISTORY
     : (liveData?.history ?? []);
 
+  const alternativeKpis: TrackerKPIs = mockMode
+    ? computeAlternativeSinglesKPIs(
+        MOCK_HISTORY.map((p) => ({ ...p, isMock: false }))
+      )
+    : (liveData?.alternativeKpis ?? computeAlternativeSinglesKPIs(allHistory));
+
+  const alternativeSinglesEntries: Array<{ slateDate: string; leg: PickLeg }> =
+    allHistory.flatMap((pick) =>
+      (pick.alternatives ?? []).map((leg) => ({
+        slateDate: pick.slateDate,
+        leg,
+      }))
+    );
+
+  const filteredAlternatives =
+    filter === "all"
+      ? alternativeSinglesEntries
+      : alternativeSinglesEntries.filter((e) => e.leg.legStatus === filter);
+
   const filteredHistory =
     filter === "all"
       ? allHistory
@@ -263,7 +286,7 @@ export function ResultsTrackerClient() {
               : "Data unavailable"}
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            Target cap: 1.50 – 2.20
+            Target band: 2.00 – 3.00
           </div>
         </div>
 
@@ -307,6 +330,18 @@ export function ResultsTrackerClient() {
             {label}
           </button>
         ))}
+      </div>
+
+      {/* Main Daily Picks Section Label */}
+      <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
+        <div>
+          <h2 className="text-sm font-bold tracking-tight text-white">
+            Main Daily Picks — Results Ledger
+          </h2>
+          <p className="text-[11px] text-slate-400">
+            Official 2.00 – 3.00 main daily single or 2-leg combo results (separate from Alternative Singles)
+          </p>
+        </div>
       </div>
 
       {/* History List */}
@@ -463,6 +498,132 @@ export function ResultsTrackerClient() {
           ))}
         </div>
       )}
+
+      {/* Dedicated Alternative Singles Results Section (Explicitly Separated) */}
+      <section className="space-y-4 border-t border-slate-800 pt-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-sky-400" />
+            <div>
+              <h2 className="text-base font-bold tracking-tight text-white">
+                Alternative Singles — Results &amp; KPIs
+              </h2>
+              <p className="text-xs text-slate-400">
+                Tracked separately from the Main Daily Pick so you can check exact scores and hit rate on Alternative Singles independently.
+              </p>
+            </div>
+          </div>
+          <span className="rounded-full border border-sky-500/40 bg-sky-500/10 px-3 py-1 text-[11px] font-semibold text-sky-300">
+            Alternative Singles Results
+          </span>
+        </div>
+
+        {/* Alternative Singles KPI Cards */}
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <div className="rounded-xl border border-sky-500/20 bg-[#111827] p-4">
+            <div className="text-xs text-slate-400">
+              Alternative Singles Hit Rate
+            </div>
+            <div className="mt-1 font-mono text-2xl font-bold text-sky-400">
+              {alternativeKpis.hitRatePercent !== null
+                ? `${alternativeKpis.hitRatePercent.toFixed(1)}%`
+                : "Data unavailable"}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              Won / (Won + Lost)
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-sky-500/20 bg-[#111827] p-4">
+            <div className="text-xs text-slate-400">
+              Alternative Singles Record
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-xs font-bold">
+              <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+                {alternativeKpis.won}W
+              </span>
+              <span className="rounded bg-rose-500/15 px-2 py-0.5 text-rose-300">
+                {alternativeKpis.lost}L
+              </span>
+              <span className="rounded bg-slate-700/60 px-2 py-0.5 text-slate-300">
+                {alternativeKpis.pushVoid}P
+              </span>
+              <span className="rounded bg-sky-500/15 px-2 py-0.5 text-sky-300">
+                {alternativeKpis.pending} Open
+              </span>
+            </div>
+            <div className="mt-1.5 text-[11px] text-slate-500">
+              {alternativeKpis.totalSettled} settled single(s)
+            </div>
+          </div>
+
+          <div className="col-span-2 rounded-xl border border-sky-500/20 bg-[#111827] p-4 sm:col-span-1">
+            <div className="text-xs text-slate-400">
+              Alternative Singles Avg Odds
+            </div>
+            <div className="mt-1 font-mono text-2xl font-bold text-white">
+              {alternativeKpis.averageOdds !== null
+                ? `${alternativeKpis.averageOdds.toFixed(2)}x`
+                : "Data unavailable"}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              Individual single selections
+            </div>
+          </div>
+        </div>
+
+        {/* Alternative Singles Ledger Rows */}
+        {filteredAlternatives.length === 0 ? (
+          <div className="rounded-xl border border-slate-800 bg-[#111827] p-6 text-center text-xs text-slate-400">
+            No Alternative Singles recorded for this filter yet.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {filteredAlternatives.map(({ slateDate, leg }, idx) => (
+              <div
+                key={`alt-${slateDate}-${leg.fixtureId}-${leg.marketCode}-${idx}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/20 bg-[#111827] px-4 py-3 text-xs"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-sky-300">
+                      Alternative Single
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {slateDate}
+                    </span>
+                    <span className="font-semibold text-white">
+                      {leg.homeTeam} vs {leg.awayTeam}
+                    </span>
+                    {leg.finalHomeGoals !== null &&
+                      leg.finalAwayGoals !== null && (
+                        <span className="font-mono font-bold text-sky-300">
+                          ({leg.finalHomeGoals}–{leg.finalAwayGoals})
+                        </span>
+                      )}
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-400">
+                    {leg.leagueName} ({leg.leagueCountry}) &bull;{" "}
+                    {formatWatKickoff(leg.kickoffUtc)}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-200">
+                    {leg.marketLabel}
+                  </span>
+                  <span className="font-mono text-xs font-bold text-slate-200">
+                    {leg.legStatus === "push_void"
+                      ? "1.00x (Push)"
+                      : `${leg.decimalOdds.toFixed(2)}x`}
+                  </span>
+                  {statusBadge(leg.legStatus)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
