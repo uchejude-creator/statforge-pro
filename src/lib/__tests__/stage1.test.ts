@@ -152,6 +152,10 @@ test("Combo selector rejects same-match legs, >2.20 odds, and stacked Under 2.5"
   const u25B = makeLeg({ fixtureId: 202, decimalOdds: 1.35, marketCode: "UNDER_2_5" });
   assert.equal(areLegsCombinable(u25A, u25B), false, "Must not stack two Under 2.5 legs");
 
+  const o15A = makeLeg({ fixtureId: 203, decimalOdds: 1.25, marketCode: "OVER_1_5" });
+  const o15B = makeLeg({ fixtureId: 204, decimalOdds: 1.25, marketCode: "OVER_1_5" });
+  assert.equal(areLegsCombinable(o15A, o15B), false, "Must not stack two Over 1.5 legs");
+
   const pick = selectOptimalDailyPick({
     slateDate: "2026-12-24",
     candidates: [legA, legB],

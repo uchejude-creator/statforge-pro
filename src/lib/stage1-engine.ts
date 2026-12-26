@@ -123,9 +123,9 @@ function buildFinalistFromEvaluation(params: {
 
   evaluatedLegs.sort(
     (a, b) =>
-      b.modelProb * 60 +
-      b.edgePercent * 2 -
-      (a.modelProb * 60 + a.edgePercent * 2)
+      b.modelProb * 42 +
+      b.edgePercent * 3.0 -
+      (a.modelProb * 42 + a.edgePercent * 3.0)
   );
 
   const topLeg = evaluatedLegs[0];
@@ -141,28 +141,48 @@ function buildFinalistFromEvaluation(params: {
     expectedAwayGoals: lambdaAway,
     h2h,
     legs: evaluatedLegs,
-    bestScore: topLeg.modelProb * 60 + topLeg.edgePercent * 2,
+    bestScore: topLeg.modelProb * 42 + topLeg.edgePercent * 3.0,
   };
 }
 
-/**
- * Scores a fixture purely from its vig-removed market odds & probability —
- * completely league-agnostic so games from ANY league in the world compete strictly
- * on probability and usable odds range (1.18–2.20).
- */
-function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): number {
-  let best = 0;
-  for (const q of quotes) {
-    // Only consider playable high-predictability odds (useful as single or 2-leg combo)
-    if (q.decimalOdds < 1.18 || q.decimalOdds > 2.2) continue;
+const OUTCOME_MARKETS = new Set([
+  "1X",
+  "X2",
+  "DNB_HOME",
+  "DNB_AWAY",
+  "AH_0_HOME",
+  "AH_0_AWAY",
+  "AH_MINUS_0_5_HOME",
+  "AH_MINUS_0_5_AWAY",
+]);
 
-    // Prioritize high true probability within actionable odds (sweet spot 1.22–1.95)
-    const oddsUsabilityBonus =
-      q.decimalOdds >= 1.22 && q.decimalOdds <= 1.95 ? 0.05 : 0;
-    const score = q.fairImpliedProb + oddsUsabilityBonus;
-    if (score > best) best = score;
+/**
+ * Scores a fixture separately for outcome markets (1X, X2, DNB, AH 0/-0.5)
+ * and goals markets (Over/Under 1.5, Under 2.5) — 100% league-agnostic — so
+ * high-probability Double Chance / DNB / AH / Under 2.5 fixtures aren't crowded
+ * out by 1.20 Over 1.5 games.
+ */
+function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): {
+  outcomeScore: number;
+  goalsScore: number;
+} {
+  let outcomeScore = 0;
+  let goalsScore = 0;
+
+  for (const q of quotes) {
+    if (q.decimalOdds < 1.2 || q.decimalOdds > 2.2) continue;
+    const sweetSpotBonus =
+      q.decimalOdds >= 1.28 && q.decimalOdds <= 2.0 ? 0.05 : 0;
+    const score = q.fairImpliedProb + sweetSpotBonus;
+
+    if (OUTCOME_MARKETS.has(q.marketCode)) {
+      if (score > outcomeScore) outcomeScore = score;
+    } else {
+      if (score > goalsScore) goalsScore = score;
+    }
   }
-  return best;
+
+  return { outcomeScore, goalsScore };
 }
 
 /**
@@ -261,27 +281,58 @@ export async function runStage1SlateEvaluation(
     }
   }
 
-  // ---- Step 2A: Global Odds -> Pure Probability Ranking (Zero League Bias!) ----
+  // ---- Step 2A: Global Odds -> Pure Probability Ranking Across ALL Markets (Zero League Bias!) ----
   if (globalOddsAvailable && oddsByFixture.size > 0) {
-    const globallyRanked: Array<{
+    const outcomeRanked: Array<{
       fixture: RawFixture;
       quotes: ParsedMarketQuote[];
-      probScore: number;
+      score: number;
+    }> = [];
+    const goalsRanked: Array<{
+      fixture: RawFixture;
+      quotes: ParsedMarketQuote[];
+      score: number;
     }> = [];
 
     for (const [fid, quotes] of oddsByFixture.entries()) {
       const fixture = fixtureById.get(fid);
       if (!fixture) continue;
-      const probScore = scoreFixtureByMarketProbability(quotes);
-      if (probScore > 0) {
-        globallyRanked.push({ fixture, quotes, probScore });
+      const { outcomeScore, goalsScore } = scoreFixtureByMarketProbability(quotes);
+      if (outcomeScore > 0) {
+        outcomeRanked.push({ fixture, quotes, score: outcomeScore });
+      }
+      if (goalsScore > 0) {
+        goalsRanked.push({ fixture, quotes, score: goalsScore });
       }
     }
 
-    // Rank strictly by highest probability / playable odds across ALL leagues worldwide
-    globallyRanked.sort((a, b) => b.probScore - a.probScore);
+    outcomeRanked.sort((a, b) => b.score - a.score);
+    goalsRanked.sort((a, b) => b.score - a.score);
 
-    const topGlobalCandidates = globallyRanked.slice(0, 12);
+    // Interleave top global outcome-market candidates (1X/X2/DNB/AH) and top global
+    // goals-market candidates (O1.5/U2.5) so every allowed market type gets evaluated fairly!
+    const topGlobalCandidates: Array<{
+      fixture: RawFixture;
+      quotes: ParsedMarketQuote[];
+    }> = [];
+    const seenIds = new Set<number>();
+    const maxCandidates = 12;
+
+    for (let i = 0; i < Math.max(outcomeRanked.length, goalsRanked.length); i++) {
+      const outItem = outcomeRanked[i];
+      if (outItem && !seenIds.has(outItem.fixture.fixture.id)) {
+        seenIds.add(outItem.fixture.fixture.id);
+        topGlobalCandidates.push({ fixture: outItem.fixture, quotes: outItem.quotes });
+        if (topGlobalCandidates.length >= maxCandidates) break;
+      }
+      const goalItem = goalsRanked[i];
+      if (goalItem && !seenIds.has(goalItem.fixture.fixture.id)) {
+        seenIds.add(goalItem.fixture.fixture.id);
+        topGlobalCandidates.push({ fixture: goalItem.fixture, quotes: goalItem.quotes });
+        if (topGlobalCandidates.length >= maxCandidates) break;
+      }
+    }
+
     const finalists: Stage1Finalist[] = [];
 
     for (const candidate of topGlobalCandidates) {

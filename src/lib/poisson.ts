@@ -100,8 +100,8 @@ export function estimateExpectedGoals(
     input.awayLast5AwayConcededPerGame
   );
 
-  // Empirical-Bayes shrinkage (25% toward league baseline) prevents small-sample
-  // goal rates from multiplying into unrealistic 90%+ probabilities or inflated edges.
+  // Blend shrunk multiplicative attack/defense strength (50%) with direct match-level
+  // additive expectation (50%) so high-scoring lower leagues don't blow up xG or inflate Over 1.5 edges.
   const shrink = (rate: number, baseline: number) => rate * 0.75 + baseline * 0.25;
 
   const homeAttackStrength = shrink(homeScored, avgHome) / avgHome;
@@ -109,8 +109,13 @@ export function estimateExpectedGoals(
   const awayAttackStrength = shrink(awayScored, avgAway) / avgAway;
   const homeDefenseWeakness = shrink(homeConceded, avgAway) / avgAway;
 
-  const rawLambdaHome = homeAttackStrength * awayDefenseWeakness * avgHome;
-  const rawLambdaAway = awayAttackStrength * homeDefenseWeakness * avgAway;
+  const multLambdaHome = homeAttackStrength * awayDefenseWeakness * avgHome;
+  const multLambdaAway = awayAttackStrength * homeDefenseWeakness * avgAway;
+  const addLambdaHome = (shrink(homeScored, avgHome) + shrink(awayConceded, avgHome)) / 2;
+  const addLambdaAway = (shrink(awayScored, avgAway) + shrink(homeConceded, avgAway)) / 2;
+
+  const rawLambdaHome = multLambdaHome * 0.5 + addLambdaHome * 0.5;
+  const rawLambdaAway = multLambdaAway * 0.5 + addLambdaAway * 0.5;
 
   // Guard against extreme division outliers while preserving real variance
   const clamp = (val: number, min: number, max: number) =>
@@ -372,8 +377,9 @@ export function areLegsCombinable(legA: PickLeg, legB: PickLeg): boolean {
     return false;
   }
 
-  // Never blindly stack identical Under 2.5 or Under 1.5 goal-suppression scripts
+  // Never blindly stack identical goal-script markets (Over 1.5 + Over 1.5, Under 2.5 + Under 2.5, Under 1.5 + Under 1.5)
   if (
+    (legA.marketCode === "OVER_1_5" && legB.marketCode === "OVER_1_5") ||
     (legA.marketCode === "UNDER_2_5" && legB.marketCode === "UNDER_2_5") ||
     (legA.marketCode === "UNDER_1_5" && legB.marketCode === "UNDER_1_5")
   ) {
@@ -417,9 +423,10 @@ export function selectOptimalDailyPick(params: {
     )
     .map((leg) => ({
       leg,
-      // Safety-first value score: prioritizes true probability + edge + confidence
+      // Balanced safety + edge value score so genuine 1.50–2.20 Singles (DNB, AH, 1X/X2, U2.5)
+      // compete fairly instead of always being crowded out by 1.22 Over 1.5 favorites.
       rankScore:
-        leg.modelProb * 60 + leg.edgePercent * 2.2 + leg.confidenceScore * 0.25,
+        leg.modelProb * 42 + leg.edgePercent * 3.0 + leg.confidenceScore * 0.25,
     }))
     .sort((a, b) => b.rankScore - a.rankScore);
 
@@ -451,7 +458,7 @@ export function selectOptimalDailyPick(params: {
       // Slight variance discount (-3) for 2-leg combos so a combo only beats a single
       // when its combined safety + edge genuinely exceeds the best single.
       const rankScore =
-        combinedProb * 60 + combinedEdge * 2.2 + avgConfidence * 0.25 - 3;
+        combinedProb * 42 + combinedEdge * 3.0 + avgConfidence * 0.25 - 3;
 
       comboCandidates.push({
         legs: [a, b],
@@ -540,15 +547,29 @@ export function selectAlternativePicks(params: {
     )
     .sort(
       (a, b) =>
-        b.modelProb * 55 +
-        b.edgePercent * 2.2 +
+        b.modelProb * 40 +
+        b.edgePercent * 3.0 +
         b.confidenceScore * 0.25 -
-        (a.modelProb * 55 + a.edgePercent * 2.2 + a.confidenceScore * 0.25)
+        (a.modelProb * 40 + a.edgePercent * 3.0 + a.confidenceScore * 0.25)
     );
 
-  // Pick at most 1 best market per distinct fixture so alternatives show diverse matches
+  // Pick at most 1 best market per distinct fixture, and promote market diversity
+  // (prefer distinct markets before repeating Over 1.5 or any single market type).
   const seenFixtures = new Set<number>();
+  const marketCounts = new Map<MarketCode, number>();
   const alternatives: PickLeg[] = [];
+
+  // Pass 1: Prefer at most 1 pick per market type across distinct fixtures
+  for (const leg of eligible) {
+    if (seenFixtures.has(leg.fixtureId)) continue;
+    if ((marketCounts.get(leg.marketCode) ?? 0) >= 1) continue;
+    seenFixtures.add(leg.fixtureId);
+    marketCounts.set(leg.marketCode, (marketCounts.get(leg.marketCode) ?? 0) + 1);
+    alternatives.push(leg);
+    if (alternatives.length >= maxAlternatives) return alternatives;
+  }
+
+  // Pass 2: Fill remaining slots from unused fixtures if fewer than maxAlternatives
   for (const leg of eligible) {
     if (seenFixtures.has(leg.fixtureId)) continue;
     seenFixtures.add(leg.fixtureId);
