@@ -4,6 +4,7 @@ import {
   ApiFootballConfigError,
   fetchDailyFixtures,
   fetchFixtureOdds,
+  fetchFixturePredictions,
   fetchFixtureScore,
   fetchHeadToHead,
   fetchLeagueStandings,
@@ -65,6 +66,18 @@ export async function GET(request: NextRequest) {
           );
         }
         const result = await fetchHeadToHead(homeId, awayId, slateDate);
+        return NextResponse.json({ ok: true, ...result });
+      }
+
+      case "predictions": {
+        const fixtureId = Number(searchParams.get("fixture"));
+        if (!Number.isInteger(fixtureId)) {
+          return NextResponse.json(
+            { ok: false, error: "Valid integer 'fixture' ID is required." },
+            { status: 400 }
+          );
+        }
+        const result = await fetchFixturePredictions(fixtureId, slateDate);
         return NextResponse.json({ ok: true, ...result });
       }
 

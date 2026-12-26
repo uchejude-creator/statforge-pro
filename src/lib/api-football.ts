@@ -26,6 +26,20 @@ export class ApiBudgetExceededError extends Error {
   }
 }
 
+export class ApiPlanRestrictedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApiPlanRestrictedError";
+  }
+}
+
+export class ApiRateLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApiRateLimitError";
+  }
+}
+
 export interface ApiFootballResponse<T> {
   data: T;
   fromCache: boolean;
@@ -276,9 +290,19 @@ async function fetchFromApiFootball<T>(options: {
       Object.keys(json.errors).length > 0);
 
   if (hasErrors) {
-    throw new Error(
-      `API-Football returned error: ${JSON.stringify(json.errors)}`
-    );
+    const serialized = JSON.stringify(json.errors);
+    const lower = serialized.toLowerCase();
+    if (lower.includes("free plans do not have access") || lower.includes("\"plan\"")) {
+      throw new ApiPlanRestrictedError(
+        `API-Football plan restriction on ${options.endpoint}: ${serialized}`
+      );
+    }
+    if (lower.includes("ratelimit") || lower.includes("too many requests")) {
+      throw new ApiRateLimitError(
+        `API-Football rate limit hit on ${options.endpoint}: ${serialized}`
+      );
+    }
+    throw new Error(`API-Football returned error: ${serialized}`);
   }
 
   const payload = (json.response ?? []) as T;
@@ -360,6 +384,23 @@ export async function fetchHeadToHead(
     endpoint: "/fixtures/headtohead",
     params: { h2h: pair },
     cacheKey: `h2h:${pair}:${slateDate}`,
+    slateDate,
+    ttlHours: 24,
+  });
+}
+
+/**
+ * Fetches API-Football /predictions for a fixture (contains current-season home/away
+ * goal averages, last-5 form, and H2H in 1 cached call — Free Plan friendly).
+ */
+export async function fetchFixturePredictions(
+  fixtureId: number,
+  slateDate: string = getWatDateString()
+) {
+  return fetchFromApiFootball<unknown[]>({
+    endpoint: "/predictions",
+    params: { fixture: fixtureId },
+    cacheKey: `predictions:${fixtureId}:${slateDate}`,
     slateDate,
     ttlHours: 24,
   });

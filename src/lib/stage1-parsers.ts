@@ -67,6 +67,122 @@ export interface ParsedMarketQuote {
   fairImpliedProb: number;
 }
 
+export interface ParsedPredictionTeamStats {
+  homePlayed: number;
+  awayPlayed: number;
+  homeSeasonScoredPerGame: number;
+  homeSeasonConcededPerGame: number;
+  awaySeasonScoredPerGame: number;
+  awaySeasonConcededPerGame: number;
+  homeLast5ScoredPerGame: number | null;
+  homeLast5ConcededPerGame: number | null;
+  awayLast5ScoredPerGame: number | null;
+  awayLast5ConcededPerGame: number | null;
+  h2hRaw: unknown[];
+}
+
+interface RawPredictionTeam {
+  last_5?: {
+    goals?: {
+      for?: { average?: string | number };
+      against?: { average?: string | number };
+    };
+  };
+  league?: {
+    fixtures?: {
+      played?: { home?: number; away?: number; total?: number };
+    };
+    goals?: {
+      for?: { average?: { home?: string | number; away?: string | number; total?: string | number } };
+      against?: { average?: { home?: string | number; away?: string | number; total?: string | number } };
+    };
+  };
+}
+
+interface RawPredictionWrapper {
+  teams?: {
+    home?: RawPredictionTeam;
+    away?: RawPredictionTeam;
+  };
+  h2h?: unknown[];
+}
+
+function parsePositiveFloat(val: string | number | undefined): number | null {
+  if (val === undefined || val === null) return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Extracts verified current-season home/away goal averages, last-5 form, and H2H
+ * from an API-Football /predictions response (1 single call per fixture).
+ */
+export function parsePredictionStats(
+  rawPredictions: unknown[]
+): ParsedPredictionTeamStats | null {
+  const list = Array.isArray(rawPredictions)
+    ? (rawPredictions as RawPredictionWrapper[])
+    : [];
+  const item = list[0];
+  const home = item?.teams?.home;
+  const away = item?.teams?.away;
+  if (!home || !away) return null;
+
+  const homeVenuePlayed = Number(home.league?.fixtures?.played?.home ?? 0);
+  const homeTotalPlayed = Number(home.league?.fixtures?.played?.total ?? 0);
+  const awayVenuePlayed = Number(away.league?.fixtures?.played?.away ?? 0);
+  const awayTotalPlayed = Number(away.league?.fixtures?.played?.total ?? 0);
+
+  if (homeTotalPlayed < 3 || awayTotalPlayed < 3) {
+    return null;
+  }
+
+  const homeSeasonScored =
+    (homeVenuePlayed >= 3
+      ? parsePositiveFloat(home.league?.goals?.for?.average?.home)
+      : null) ?? parsePositiveFloat(home.league?.goals?.for?.average?.total);
+  const homeSeasonConceded =
+    (homeVenuePlayed >= 3
+      ? parsePositiveFloat(home.league?.goals?.against?.average?.home)
+      : null) ?? parsePositiveFloat(home.league?.goals?.against?.average?.total);
+
+  const awaySeasonScored =
+    (awayVenuePlayed >= 3
+      ? parsePositiveFloat(away.league?.goals?.for?.average?.away)
+      : null) ?? parsePositiveFloat(away.league?.goals?.for?.average?.total);
+  const awaySeasonConceded =
+    (awayVenuePlayed >= 3
+      ? parsePositiveFloat(away.league?.goals?.against?.average?.away)
+      : null) ?? parsePositiveFloat(away.league?.goals?.against?.average?.total);
+
+  if (
+    homeSeasonScored === null ||
+    homeSeasonConceded === null ||
+    awaySeasonScored === null ||
+    awaySeasonConceded === null
+  ) {
+    return null;
+  }
+
+  return {
+    homePlayed: homeVenuePlayed || homeTotalPlayed,
+    awayPlayed: awayVenuePlayed || awayTotalPlayed,
+    homeSeasonScoredPerGame: homeSeasonScored,
+    homeSeasonConcededPerGame: homeSeasonConceded,
+    awaySeasonScoredPerGame: awaySeasonScored,
+    awaySeasonConcededPerGame: awaySeasonConceded,
+    homeLast5ScoredPerGame: parsePositiveFloat(home.last_5?.goals?.for?.average),
+    homeLast5ConcededPerGame: parsePositiveFloat(
+      home.last_5?.goals?.against?.average
+    ),
+    awayLast5ScoredPerGame: parsePositiveFloat(away.last_5?.goals?.for?.average),
+    awayLast5ConcededPerGame: parsePositiveFloat(
+      away.last_5?.goals?.against?.average
+    ),
+    h2hRaw: Array.isArray(item?.h2h) ? item.h2h : [],
+  };
+}
+
 /**
  * Parses H2H strictly from the last 2 seasons (excluding friendlies).
  * Sets insufficient=true if fewer than 2 qualifying meetings exist.
@@ -252,7 +368,12 @@ export function parseFixtureOddsWithVigRemoval(
         }
       }
 
-      if (bet.id === 13 || name === "draw no bet") {
+      // In API-Football v3, Draw No Bet is bet.id === 2 ("Home/Away", 2-way without Draw)
+      // or explicitly named "Draw No Bet". Never use bet.id === 13 (that is First Half Winner).
+      if (
+        (bet.id === 2 || name === "home/away" || name === "draw no bet") &&
+        !valMap.has("draw")
+      ) {
         const oHome = valMap.get("home");
         const oAway = valMap.get("away");
         if (oHome && oAway) {

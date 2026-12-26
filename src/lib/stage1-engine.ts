@@ -1,6 +1,9 @@
 import {
+  ApiPlanRestrictedError,
+  ApiRateLimitError,
   fetchDailyFixtures,
   fetchFixtureOdds,
+  fetchFixturePredictions,
   fetchHeadToHead,
   fetchLeagueStandings,
   fetchTeamLastFixtures,
@@ -15,6 +18,7 @@ import {
 import {
   parseFixtureOddsWithVigRemoval,
   parseLastTwoSeasonsH2H,
+  parsePredictionStats,
   parseRecentForm,
   type RawFixture,
   type RawStandingsWrapper,
@@ -44,14 +48,246 @@ export interface Stage1Result {
   finalists: Stage1Finalist[];
   budget: ApiBudgetStatus;
   fetchedAt: string;
+  mode: "standings" | "predictions";
+}
+
+// Tier 1: Top 5 European leagues, UEFA club competitions & major international tournaments
+const TIER_1_LEAGUE_IDS = new Set<number>([
+  1, // World Cup
+  2, // UEFA Champions League
+  3, // UEFA Europa League
+  4, // Euro Championship
+  5, // UEFA Nations League
+  6, // Africa Cup of Nations
+  9, // Copa America
+  39, // Premier League (England)
+  61, // Ligue 1 (France)
+  78, // Bundesliga (Germany)
+  135, // Serie A (Italy)
+  140, // La Liga (Spain)
+  848, // UEFA Conference League
+]);
+
+// Tier 2: High-liquidity domestic & international leagues with reliable odds + team news
+const TIER_2_LEAGUE_IDS = new Set<number>([
+  40, // Championship (England)
+  41, // League One (England)
+  42, // League Two (England)
+  45, // FA Cup
+  48, // EFL Cup
+  62, // Ligue 2
+  71, // Serie A (Brazil)
+  79, // 2. Bundesliga
+  88, // Eredivisie (Netherlands)
+  94, // Primeira Liga (Portugal)
+  103, // Eliteserien (Norway)
+  106, // Ekstraklasa (Poland)
+  113, // Allsvenskan (Sweden)
+  119, // Superliga (Denmark)
+  128, // Liga Profesional Argentina
+  136, // Serie B (Italy)
+  141, // Segunda Division (Spain)
+  144, // Jupiler Pro League (Belgium)
+  179, // Premiership (Scotland)
+  197, // Super League (Greece)
+  203, // Super Lig (Turkey)
+  207, // Super League (Switzerland)
+  218, // Bundesliga (Austria)
+  253, // MLS (USA)
+  262, // Liga MX (Mexico)
+  307, // Pro League (Saudi Arabia)
+  345, // Czech First League
+]);
+
+const LOW_DATA_LEAGUE_PATTERN =
+  /\b(u17|u18|u19|u20|u21|u23|youth|reserve|reserves|amateur|non league|regional|oberliga|tercera|women|femin|ladies|friendly|friendlies)\b/i;
+
+export function getLeaguePriority(
+  leagueId: number,
+  leagueName: string
+): number {
+  if (TIER_1_LEAGUE_IDS.has(leagueId)) return 100;
+  if (TIER_2_LEAGUE_IDS.has(leagueId)) return 70;
+  if (LOW_DATA_LEAGUE_PATTERN.test(leagueName)) return 5;
+  return 30;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function buildFinalistFromEvaluation(params: {
+  fixture: RawFixture;
+  lambdaHome: number;
+  lambdaAway: number;
+  h2h: H2HSummary;
+  quotes: ReturnType<typeof parseFixtureOddsWithVigRemoval>;
+  sampleCompleteness: number;
+}): Stage1Finalist | null {
+  const { fixture, lambdaHome, lambdaAway, h2h, quotes, sampleCompleteness } =
+    params;
+  const modelProbs = calculateMarketProbabilities(lambdaHome, lambdaAway);
+
+  const evaluatedLegs: PickLeg[] = [];
+  for (const q of quotes) {
+    const evaluated = evaluateMarketCandidate({
+      marketCode: q.marketCode,
+      decimalOdds: q.decimalOdds,
+      fairImpliedProb: q.fairImpliedProb,
+      rawModelProb: modelProbs[q.marketCode],
+      h2h,
+      sampleCompleteness,
+    });
+
+    if (
+      evaluated.edgePercent >= MIN_EDGE_PERCENT &&
+      evaluated.decimalOdds >= 1.15 &&
+      evaluated.decimalOdds <= 2.6
+    ) {
+      evaluatedLegs.push({
+        fixtureId: fixture.fixture.id,
+        leagueId: fixture.league.id,
+        leagueName: fixture.league.name,
+        leagueCountry: fixture.league.country,
+        kickoffUtc: fixture.fixture.date,
+        homeTeam: fixture.teams.home.name,
+        awayTeam: fixture.teams.away.name,
+        marketCode: evaluated.marketCode,
+        marketLabel: evaluated.marketLabel,
+        decimalOdds: evaluated.decimalOdds,
+        rawImpliedProb: evaluated.rawImpliedProb,
+        fairImpliedProb: evaluated.fairImpliedProb,
+        modelProb: evaluated.modelProb,
+        edgePercent: evaluated.edgePercent,
+        confidenceScore: evaluated.confidenceScore,
+        expectedHomeGoals: lambdaHome,
+        expectedAwayGoals: lambdaAway,
+        h2h,
+        bttsDowngraded: evaluated.bttsDowngraded,
+        newsStatus: "unavailable",
+        newsNotes: [],
+        legStatus: "pending",
+        finalHomeGoals: null,
+        finalAwayGoals: null,
+      });
+    }
+  }
+
+  if (evaluatedLegs.length === 0) return null;
+
+  evaluatedLegs.sort(
+    (a, b) =>
+      b.modelProb * 60 +
+      b.edgePercent * 2 -
+      (a.modelProb * 60 + a.edgePercent * 2)
+  );
+
+  const topLeg = evaluatedLegs[0];
+  return {
+    fixtureId: fixture.fixture.id,
+    leagueId: fixture.league.id,
+    leagueName: fixture.league.name,
+    leagueCountry: fixture.league.country,
+    kickoffUtc: fixture.fixture.date,
+    homeTeam: fixture.teams.home.name,
+    awayTeam: fixture.teams.away.name,
+    expectedHomeGoals: lambdaHome,
+    expectedAwayGoals: lambdaAway,
+    h2h,
+    legs: evaluatedLegs,
+    bestScore: topLeg.modelProb * 60 + topLeg.edgePercent * 2,
+  };
+}
+
+/**
+ * Selects a balanced slate of top upcoming fixtures spread across the highest-priority
+ * leagues playing today so top leagues (Premier League, Championship, Premiership,
+ * Jupiler Pro League, etc.) are always evaluated ahead of low-coverage non-league fixtures.
+ */
+function selectBalancedPriorityFixtures(
+  upcomingFixtures: RawFixture[],
+  maxFixtures: number
+): RawFixture[] {
+  const byLeague = new Map<
+    string,
+    { priority: number; fixtures: RawFixture[] }
+  >();
+
+  for (const f of upcomingFixtures) {
+    const key = `${f.league.id}:${f.league.season}`;
+    const existing = byLeague.get(key);
+    if (existing) {
+      existing.fixtures.push(f);
+    } else {
+      byLeague.set(key, {
+        priority: getLeaguePriority(f.league.id, f.league.name),
+        fixtures: [f],
+      });
+    }
+  }
+
+  // Sort leagues by priority desc, then fixture volume desc
+  const rankedLeagues = [...byLeague.values()].sort(
+    (a, b) => b.priority - a.priority || b.fixtures.length - a.fixtures.length
+  );
+
+  // Round-robin across top leagues (favoring Tier 1 with up to 4 per league, Tier 2 with up to 2)
+  const selected: RawFixture[] = [];
+  const seenFixtures = new Set<number>();
+
+  for (const lg of rankedLeagues) {
+    // Sort fixtures chronologically within each league
+    lg.fixtures.sort(
+      (a, b) =>
+        new Date(a.fixture.date).getTime() - new Date(b.fixture.date).getTime()
+    );
+  }
+
+  // Pass 1: Tier 1 leagues (up to 5 matches)
+  for (const lg of rankedLeagues.filter((l) => l.priority >= 100)) {
+    for (const f of lg.fixtures.slice(0, 5)) {
+      if (selected.length >= maxFixtures) return selected;
+      if (!seenFixtures.has(f.fixture.id)) {
+        seenFixtures.add(f.fixture.id);
+        selected.push(f);
+      }
+    }
+  }
+
+  // Pass 2: Tier 2 leagues (round-robin 2 per league so we cover diverse top leagues)
+  const tier2 = rankedLeagues.filter((l) => l.priority >= 70 && l.priority < 100);
+  for (let round = 0; round < 2; round++) {
+    for (const lg of tier2) {
+      const f = lg.fixtures[round];
+      if (!f || seenFixtures.has(f.fixture.id)) continue;
+      seenFixtures.add(f.fixture.id);
+      selected.push(f);
+      if (selected.length >= maxFixtures) return selected;
+    }
+  }
+
+  // Pass 3: Remaining official leagues if slots remain
+  const rest = rankedLeagues.filter((l) => l.priority < 70);
+  for (let round = 0; round < 2; round++) {
+    for (const lg of rest) {
+      const f = lg.fixtures[round];
+      if (!f || seenFixtures.has(f.fixture.id)) continue;
+      seenFixtures.add(f.fixture.id);
+      selected.push(f);
+      if (selected.length >= maxFixtures) return selected;
+    }
+  }
+
+  return selected;
 }
 
 /**
  * Runs Stage 1 across the full daily slate while strictly honoring the 100 req/day budget:
- * 1. Fetches daily fixtures (1 cached request/day).
- * 2. Fetches cached standings per active league (budget-guarded) to compute baseline xG.
- * 3. Pre-ranks fixtures to the top candidates before spending requests on form, H2H, and odds.
- * 4. Returns the top 3 to 5 Stage 1 finalists for Stage 2 Tavily news verification.
+ * - Fetches daily fixtures (1 cached request/day).
+ * - Prioritizes high-coverage top leagues, lower professional leagues, and internationals.
+ * - Uses full /standings + /form screening when available (paid plans), and automatically
+ *   switches to Free-Plan /predictions + /odds mode (2 calls/fixture, zero wasted quota)
+ *   if /standings is season-restricted on the API-Football Free Plan.
  */
 export async function runStage1SlateEvaluation(
   slateDate: string = getWatDateString(),
@@ -72,10 +308,21 @@ export async function runStage1SlateEvaluation(
     return Boolean(f?.league?.id && f?.teams?.home?.id && f?.teams?.away?.id);
   });
 
-  // Group leagues by fixture volume so standings calls cover the maximum matches per API call
+  if (upcomingFixtures.length === 0) {
+    return {
+      slateDate,
+      fixturesEvaluated: 0,
+      finalists: [],
+      budget: await getApiBudgetStatus(slateDate),
+      fetchedAt: new Date().toISOString(),
+      mode: "predictions",
+    };
+  }
+
+  // Group leagues by priority + fixture volume so top leagues are never cut off
   const leagueCounts = new Map<
     string,
-    { leagueId: number; season: number; count: number }
+    { leagueId: number; leagueName: string; season: number; count: number; priority: number }
   >();
   for (const f of upcomingFixtures) {
     const key = `${f.league.id}:${f.league.season}`;
@@ -84,16 +331,21 @@ export async function runStage1SlateEvaluation(
     else
       leagueCounts.set(key, {
         leagueId: f.league.id,
+        leagueName: f.league.name,
         season: f.league.season,
         count: 1,
+        priority: getLeaguePriority(f.league.id, f.league.name),
       });
   }
 
   const sortedLeagues = [...leagueCounts.values()].sort(
-    (a, b) => b.count - a.count
+    (a, b) => b.priority - a.priority || b.count - a.count
   );
 
-  // Reserve at least 30 daily requests for form + H2H + odds + manual score refreshes
+  // Probe standings on the highest-priority league first.
+  // If API-Football Free Plan restricts the current season, immediately switch to
+  // Free-Plan /predictions + /odds mode without burning additional requests on /standings.
+  let standingsPlanRestricted = false;
   const standingsMap = new Map<
     string,
     {
@@ -103,9 +355,9 @@ export async function runStage1SlateEvaluation(
     }
   >();
 
-  for (const lg of sortedLeagues.slice(0, 15)) {
+  for (const lg of sortedLeagues.slice(0, 10)) {
     const budget = await getApiBudgetStatus(slateDate);
-    if (budget.remaining <= 30) break;
+    if (budget.remaining <= 35) break;
 
     try {
       const resp = await fetchLeagueStandings(lg.leagueId, lg.season, slateDate);
@@ -136,12 +388,129 @@ export async function runStage1SlateEvaluation(
         avgAwayGoals: totalAwayGoals / totalAwayPlayed,
         teams,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiPlanRestrictedError) {
+        standingsPlanRestricted = true;
+        break;
+      }
+      if (error instanceof ApiRateLimitError) {
+        break;
+      }
       continue;
     }
   }
 
-  // Coarse Stage 1 screening using league standings (0 extra API calls)
+  // ---- MODE A: Free-Plan /predictions + /odds Mode (2 API calls per fixture) ----
+  if (standingsPlanRestricted || standingsMap.size === 0) {
+    const priorityFixtures = selectBalancedPriorityFixtures(upcomingFixtures, 10);
+    const finalists: Stage1Finalist[] = [];
+    let uncachedCallsThisRun = 0;
+
+    for (const fixture of priorityFixtures) {
+      const budget = await getApiBudgetStatus(slateDate);
+      if (budget.remaining < 10) break;
+
+      // Respect API-Football Free Plan 10 requests/minute rate limit
+      if (uncachedCallsThisRun >= 8) {
+        await sleep(6500);
+      }
+
+      try {
+        const predRes = await fetchFixturePredictions(fixture.fixture.id, slateDate);
+        if (!predRes.fromCache) uncachedCallsThisRun++;
+
+        const stats = parsePredictionStats(predRes.data);
+        if (!stats) continue;
+
+        if (uncachedCallsThisRun >= 8) {
+          await sleep(6500);
+        }
+
+        const oddsRes = await fetchFixtureOdds(fixture.fixture.id, slateDate);
+        if (!oddsRes.fromCache) uncachedCallsThisRun++;
+
+        const quotes = parseFixtureOddsWithVigRemoval(oddsRes.data);
+        if (quotes.length === 0) continue;
+
+        let h2hRaw = stats.h2hRaw;
+        if (h2hRaw.length === 0) {
+          const bAfter = await getApiBudgetStatus(slateDate);
+          if (bAfter.remaining >= 10) {
+            if (uncachedCallsThisRun >= 8) {
+              await sleep(6500);
+            }
+            const h2hRes = await fetchHeadToHead(
+              fixture.teams.home.id,
+              fixture.teams.away.id,
+              slateDate
+            );
+            if (!h2hRes.fromCache) uncachedCallsThisRun++;
+            h2hRaw = h2hRes.data;
+          }
+        }
+
+        const h2h = parseLastTwoSeasonsH2H(h2hRaw, fixture.league.season);
+
+        // Standard football home/away scoring normalization constants (1.46 home / 1.16 away)
+        const xg = estimateExpectedGoals({
+          leagueAvgHomeGoals: 1.46,
+          leagueAvgAwayGoals: 1.16,
+          homeSeasonScoredPerGame: stats.homeSeasonScoredPerGame,
+          homeSeasonConcededPerGame: stats.homeSeasonConcededPerGame,
+          awaySeasonScoredPerGame: stats.awaySeasonScoredPerGame,
+          awaySeasonConcededPerGame: stats.awaySeasonConcededPerGame,
+          homeLast10ScoredPerGame: null,
+          homeLast10ConcededPerGame: null,
+          awayLast10ScoredPerGame: null,
+          awayLast10ConcededPerGame: null,
+          homeLast5HomeScoredPerGame: stats.homeLast5ScoredPerGame,
+          homeLast5HomeConcededPerGame: stats.homeLast5ConcededPerGame,
+          awayLast5AwayScoredPerGame: stats.awayLast5ScoredPerGame,
+          awayLast5AwayConcededPerGame: stats.awayLast5ConcededPerGame,
+        });
+
+        const sampleCompleteness =
+          [
+            stats.homePlayed >= 5,
+            stats.awayPlayed >= 5,
+            stats.homeLast5ScoredPerGame !== null,
+            stats.awayLast5ScoredPerGame !== null,
+            !h2h.insufficient,
+          ].filter(Boolean).length / 5;
+
+        const finalist = buildFinalistFromEvaluation({
+          fixture,
+          lambdaHome: xg.lambdaHome,
+          lambdaAway: xg.lambdaAway,
+          h2h,
+          quotes,
+          sampleCompleteness,
+        });
+
+        if (finalist) {
+          finalists.push(finalist);
+        }
+      } catch (error) {
+        if (error instanceof ApiRateLimitError) {
+          await sleep(12000);
+          continue;
+        }
+        continue;
+      }
+    }
+
+    finalists.sort((a, b) => b.bestScore - a.bestScore);
+    return {
+      slateDate,
+      fixturesEvaluated: upcomingFixtures.length,
+      finalists: finalists.slice(0, maxFinalists),
+      budget: await getApiBudgetStatus(slateDate),
+      fetchedAt: new Date().toISOString(),
+      mode: "predictions",
+    };
+  }
+
+  // ---- MODE B: Full Standings + Form + H2H + Odds Mode (when /standings is accessible) ----
   const screened: Array<{
     fixture: RawFixture;
     leagueAvgHomeGoals: number;
@@ -210,8 +579,6 @@ export async function runStage1SlateEvaluation(
 
   screened.sort((a, b) => b.baselineScore - a.baselineScore);
   const topCandidates = screened.slice(0, Math.min(8, screened.length));
-
-  // Deep evaluation (Form + H2H + Odds) ONLY for top candidates to protect 100 req/day quota
   const finalists: Stage1Finalist[] = [];
 
   for (const item of topCandidates) {
@@ -222,8 +589,12 @@ export async function runStage1SlateEvaluation(
 
     try {
       const [homeFormRes, awayFormRes, h2hRes, oddsRes] = await Promise.all([
-        fetchTeamLastFixtures(fixture.teams.home.id, 10, slateDate),
-        fetchTeamLastFixtures(fixture.teams.away.id, 10, slateDate),
+        fetchTeamLastFixtures(fixture.teams.home.id, 10, slateDate).catch(
+          () => ({ data: [] as unknown[] })
+        ),
+        fetchTeamLastFixtures(fixture.teams.away.id, 10, slateDate).catch(
+          () => ({ data: [] as unknown[] })
+        ),
         fetchHeadToHead(fixture.teams.home.id, fixture.teams.away.id, slateDate),
         fetchFixtureOdds(fixture.fixture.id, slateDate),
       ]);
@@ -264,11 +635,6 @@ export async function runStage1SlateEvaluation(
         awayLast5AwayConcededPerGame: awayForm.last5VenueConceded,
       });
 
-      const modelProbs = calculateMarketProbabilities(
-        xg.lambdaHome,
-        xg.lambdaAway
-      );
-
       const sampleCompleteness =
         [
           homeForm.last10Scored !== null,
@@ -278,89 +644,30 @@ export async function runStage1SlateEvaluation(
           !h2h.insufficient,
         ].filter(Boolean).length / 5;
 
-      const evaluatedLegs: PickLeg[] = [];
-      for (const q of quotes) {
-        const evaluated = evaluateMarketCandidate({
-          marketCode: q.marketCode,
-          decimalOdds: q.decimalOdds,
-          fairImpliedProb: q.fairImpliedProb,
-          rawModelProb: modelProbs[q.marketCode],
-          h2h,
-          sampleCompleteness,
-        });
-
-        if (
-          evaluated.edgePercent >= MIN_EDGE_PERCENT &&
-          evaluated.decimalOdds >= 1.15 &&
-          evaluated.decimalOdds <= 2.6
-        ) {
-          evaluatedLegs.push({
-            fixtureId: fixture.fixture.id,
-            leagueId: fixture.league.id,
-            leagueName: fixture.league.name,
-            leagueCountry: fixture.league.country,
-            kickoffUtc: fixture.fixture.date,
-            homeTeam: fixture.teams.home.name,
-            awayTeam: fixture.teams.away.name,
-            marketCode: evaluated.marketCode,
-            marketLabel: evaluated.marketLabel,
-            decimalOdds: evaluated.decimalOdds,
-            rawImpliedProb: evaluated.rawImpliedProb,
-            fairImpliedProb: evaluated.fairImpliedProb,
-            modelProb: evaluated.modelProb,
-            edgePercent: evaluated.edgePercent,
-            confidenceScore: evaluated.confidenceScore,
-            expectedHomeGoals: xg.lambdaHome,
-            expectedAwayGoals: xg.lambdaAway,
-            h2h,
-            bttsDowngraded: evaluated.bttsDowngraded,
-            newsStatus: "unavailable",
-            newsNotes: [],
-            legStatus: "pending",
-            finalHomeGoals: null,
-            finalAwayGoals: null,
-          });
-        }
-      }
-
-      if (evaluatedLegs.length === 0) continue;
-
-      evaluatedLegs.sort(
-        (a, b) =>
-          b.modelProb * 60 +
-          b.edgePercent * 2 -
-          (a.modelProb * 60 + a.edgePercent * 2)
-      );
-
-      const topLeg = evaluatedLegs[0];
-      finalists.push({
-        fixtureId: fixture.fixture.id,
-        leagueId: fixture.league.id,
-        leagueName: fixture.league.name,
-        leagueCountry: fixture.league.country,
-        kickoffUtc: fixture.fixture.date,
-        homeTeam: fixture.teams.home.name,
-        awayTeam: fixture.teams.away.name,
-        expectedHomeGoals: xg.lambdaHome,
-        expectedAwayGoals: xg.lambdaAway,
+      const finalist = buildFinalistFromEvaluation({
+        fixture,
+        lambdaHome: xg.lambdaHome,
+        lambdaAway: xg.lambdaAway,
         h2h,
-        legs: evaluatedLegs,
-        bestScore: topLeg.modelProb * 60 + topLeg.edgePercent * 2,
+        quotes,
+        sampleCompleteness,
       });
+
+      if (finalist) {
+        finalists.push(finalist);
+      }
     } catch {
       continue;
     }
   }
 
   finalists.sort((a, b) => b.bestScore - a.bestScore);
-  const narrowedFinalists = finalists.slice(0, maxFinalists);
-  const finalBudget = await getApiBudgetStatus(slateDate);
-
   return {
     slateDate,
     fixturesEvaluated: upcomingFixtures.length,
-    finalists: narrowedFinalists,
-    budget: finalBudget,
+    finalists: finalists.slice(0, maxFinalists),
+    budget: await getApiBudgetStatus(slateDate),
     fetchedAt: new Date().toISOString(),
+    mode: "standings",
   };
 }

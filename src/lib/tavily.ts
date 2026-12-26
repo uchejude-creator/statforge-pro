@@ -49,6 +49,7 @@ function classifyNoteCategory(text: string): {
   isCritical: boolean;
   isTwoDayTurnaround: boolean;
   isUnconfirmedCritical: boolean;
+  isSevereMatchRisk: boolean;
 } {
   const lower = text.toLowerCase();
 
@@ -58,7 +59,12 @@ function classifyNoteCategory(text: string): {
     ) || /\bplayed\s+(2|two)\s+days\s+ago\b/.test(lower);
 
   const isUnconfirmedCritical =
-    /\b(late fitness test|awaiting scan|doubtful|touch and go|unconfirmed lineup|injury doubt|assessed late|major doubt|fitness concern|heavy rotation expected)\b/.test(
+    /\b(late fitness test|awaiting scan|touch and go|unconfirmed lineup|injury doubt|assessed late|major doubt|heavy rotation expected|mass rotation|injury crisis)\b/.test(
+      lower
+    );
+
+  const isSevereMatchRisk =
+    /\b(unconfirmed lineup|heavy rotation expected|mass rotation|match postponed|pitch inspection)\b/.test(
       lower
     );
 
@@ -68,24 +74,27 @@ function classifyNoteCategory(text: string): {
       isCritical: true,
       isTwoDayTurnaround,
       isUnconfirmedCritical,
+      isSevereMatchRisk,
     };
   }
 
-  if (/\b(injur|ruled out|hamstring|knee|ankle|fitness|sidelined|absent|miss the match|unavailable)\b/.test(lower)) {
+  if (/\b(injur|ruled out|hamstring|knee|ankle|fitness|sidelined|absent|miss the match|unavailable|fit to play|available)\b/.test(lower)) {
     return {
       category: "injury",
       isCritical: true,
       isTwoDayTurnaround,
       isUnconfirmedCritical,
+      isSevereMatchRisk,
     };
   }
 
-  if (/\b(rotation|rotate|rested|resting key|second[- ]string|starting xi|predicted lineup|team news)\b/.test(lower)) {
+  if (/\b(rotation|rotate|rested|resting key|second[- ]string|starting xi|predicted lineup|predicted xi|lineup|team news|squad)\b/.test(lower)) {
     return {
       category: "rotation",
       isCritical: true,
       isTwoDayTurnaround,
       isUnconfirmedCritical,
+      isSevereMatchRisk,
     };
   }
 
@@ -95,6 +104,7 @@ function classifyNoteCategory(text: string): {
       isCritical: isTwoDayTurnaround,
       isTwoDayTurnaround,
       isUnconfirmedCritical: false,
+      isSevereMatchRisk: false,
     };
   }
 
@@ -104,6 +114,7 @@ function classifyNoteCategory(text: string): {
       isCritical: false,
       isTwoDayTurnaround: false,
       isUnconfirmedCritical: false,
+      isSevereMatchRisk,
     };
   }
 
@@ -113,6 +124,7 @@ function classifyNoteCategory(text: string): {
       isCritical: false,
       isTwoDayTurnaround: false,
       isUnconfirmedCritical: false,
+      isSevereMatchRisk: false,
     };
   }
 
@@ -121,6 +133,7 @@ function classifyNoteCategory(text: string): {
     isCritical: false,
     isTwoDayTurnaround: false,
     isUnconfirmedCritical: false,
+    isSevereMatchRisk: false,
   };
 }
 
@@ -128,6 +141,52 @@ function buildGroundedSnippet(content: string, maxLen: number = 190): string {
   const cleaned = content.replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+const TEAM_STOP_WORDS = new Set([
+  "fc",
+  "cf",
+  "sc",
+  "ac",
+  "as",
+  "sv",
+  "kv",
+  "bk",
+  "sk",
+  "fk",
+  "cd",
+  "ud",
+  "sd",
+  "rc",
+  "utd",
+  "united",
+  "city",
+  "town",
+  "athletic",
+  "club",
+  "real",
+  "st",
+  "de",
+  "la",
+  "el",
+  "al",
+  "vfl",
+  "vfb",
+  "rb",
+  "tsg",
+]);
+
+function matchesTeamName(textLower: string, teamName: string): boolean {
+  const full = teamName.trim().toLowerCase();
+  if (!full) return false;
+  if (textLower.includes(full)) return true;
+
+  const tokens = full
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 4 && !TEAM_STOP_WORDS.has(t));
+
+  return tokens.some((token) => textLower.includes(token));
 }
 
 /**
@@ -145,11 +204,8 @@ export function evaluateTavilyResults(params: {
   const seenUrls = new Set<string>();
   const notes: VerifiedNewsNote[] = [];
   let hasCriticalConfirmation = false;
-  let hasUnconfirmedCriticalRisk = false;
+  let hasSevereMatchRisk = false;
   let hasTwoDayTurnaround = false;
-
-  const homeLower = params.homeTeam.toLowerCase();
-  const awayLower = params.awayTeam.toLowerCase();
 
   for (const item of params.results) {
     if (!isValidHttpUrl(item.url)) continue;
@@ -162,20 +218,22 @@ export function evaluateTavilyResults(params: {
     const combined = `${title} ${content}`;
     const combinedLower = combined.toLowerCase();
 
-    // Require relevance to at least one of the two teams
+    // Require relevance to at least one of the two teams (handles suffixes like "KV", "Utd", "FC")
     const mentionsTeam =
-      combinedLower.includes(homeLower) || combinedLower.includes(awayLower);
+      matchesTeamName(combinedLower, params.homeTeam) ||
+      matchesTeamName(combinedLower, params.awayTeam);
     if (!mentionsTeam) continue;
 
     const classification = classifyNoteCategory(combined);
     if (classification.isTwoDayTurnaround) {
       hasTwoDayTurnaround = true;
     }
+    if (classification.isSevereMatchRisk) {
+      hasSevereMatchRisk = true;
+    }
 
     if (CRITICAL_CATEGORIES.has(classification.category)) {
-      if (classification.isUnconfirmedCritical) {
-        hasUnconfirmedCriticalRisk = true;
-      } else {
+      if (!classification.isUnconfirmedCritical) {
         hasCriticalConfirmation = true;
       }
     }
@@ -193,11 +251,11 @@ export function evaluateTavilyResults(params: {
     if (notes.length >= 5) break;
   }
 
-  // Rule 5: Only missing critical injury/suspension/rotation confirmation flags
-  // "Unverified news — caution" and drops the match from the final pick card.
-  if (!hasCriticalConfirmation || hasUnconfirmedCriticalRisk) {
-    const cautionReason = hasUnconfirmedCriticalRisk
-      ? "Unverified news — caution: Critical injury, suspension, or lineup rotation remains unconfirmed."
+  // Rule 5: Only missing critical injury/suspension/rotation confirmation (or severe
+  // match-level lineup/postponement uncertainty) flags "Unverified news — caution".
+  if (!hasCriticalConfirmation || hasSevereMatchRisk) {
+    const cautionReason = hasSevereMatchRisk
+      ? "Unverified news — caution: Critical lineup rotation or match condition remains unconfirmed."
       : "Unverified news — caution: Missing confirmed injury, suspension, or lineup news from reliable sources.";
 
     return {
@@ -241,9 +299,10 @@ export async function searchFixtureTeamNews(params: {
   }
 
   const fetchedAt = new Date().toISOString();
-  const query = `"${params.homeTeam}" "${params.awayTeam}" ${params.leagueName} team news injuries suspensions predicted starting XI lineup rotation key players form referee weather ${params.slateDate}`;
+  // Keep query natural (no rigid quotes or ISO date strings that miss preview articles)
+  const query = `${params.homeTeam} vs ${params.awayTeam} ${params.leagueName} team news injuries predicted lineup`;
 
-  try {
+  const runSearch = async (topic: "news" | "general") => {
     const response = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: {
@@ -253,8 +312,8 @@ export async function searchFixtureTeamNews(params: {
         api_key: apiKey,
         query,
         search_depth: "basic",
-        topic: "news",
-        days: 3,
+        topic,
+        days: 4,
         max_results: 6,
         exclude_domains: EXCLUDED_DOMAINS,
         include_answer: false,
@@ -262,7 +321,14 @@ export async function searchFixtureTeamNews(params: {
       cache: "no-store",
     });
 
-    if (!response.ok) {
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { results?: RawTavilyResult[] };
+    return Array.isArray(payload.results) ? payload.results : [];
+  };
+
+  try {
+    const newsResults = await runSearch("news");
+    if (newsResults === null) {
       return {
         status: "unavailable",
         notes: [],
@@ -271,16 +337,30 @@ export async function searchFixtureTeamNews(params: {
       };
     }
 
-    const payload = (await response.json()) as {
-      results?: RawTavilyResult[];
-    };
-
-    return evaluateTavilyResults({
-      results: Array.isArray(payload.results) ? payload.results : [],
+    const newsEval = evaluateTavilyResults({
+      results: newsResults,
       homeTeam: params.homeTeam,
       awayTeam: params.awayTeam,
       fetchedAt,
     });
+
+    if (newsEval.status === "verified") {
+      return newsEval;
+    }
+
+    // Fallback to general web index (catches BBC/Sky/SportsMole match previews not in news feed)
+    const generalResults = await runSearch("general");
+    if (generalResults && generalResults.length > 0) {
+      const merged = [...newsResults, ...generalResults];
+      return evaluateTavilyResults({
+        results: merged,
+        homeTeam: params.homeTeam,
+        awayTeam: params.awayTeam,
+        fetchedAt,
+      });
+    }
+
+    return newsEval;
   } catch {
     return {
       status: "unavailable",

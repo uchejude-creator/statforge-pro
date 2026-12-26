@@ -12,7 +12,11 @@ import {
   selectOptimalDailyPick,
 } from "../poisson.ts";
 import { settleDailyPick, settlePickLeg } from "../settlement.ts";
-import { parseLastTwoSeasonsH2H } from "../stage1-parsers.ts";
+import {
+  parseFixtureOddsWithVigRemoval,
+  parseLastTwoSeasonsH2H,
+  parsePredictionStats,
+} from "../stage1-parsers.ts";
 import type { H2HSummary, PickLeg } from "../../types/statforge.ts";
 
 test("Poisson score matrix sums to 1.0 and derives valid market probabilities", () => {
@@ -276,4 +280,76 @@ test("selectAlternativePicks returns distinct single matches excluding main pick
     alternatives.map((a) => a.fixtureId),
     [200, 300]
   );
+});
+
+test("parsePredictionStats extracts venue averages and last-5 form from /predictions", () => {
+  const parsed = parsePredictionStats([
+    {
+      teams: {
+        home: {
+          last_5: { goals: { for: { average: "2.2" }, against: { average: "0.8" } } },
+          league: {
+            fixtures: { played: { home: 8, away: 8, total: 16 } },
+            goals: {
+              for: { average: { home: "2.1", total: "1.9" } },
+              against: { average: { home: "0.9", total: "1.0" } },
+            },
+          },
+        },
+        away: {
+          last_5: { goals: { for: { average: "1.0" }, against: { average: "1.6" } } },
+          league: {
+            fixtures: { played: { home: 8, away: 8, total: 16 } },
+            goals: {
+              for: { average: { away: "0.9", total: "1.1" } },
+              against: { average: { away: "1.7", total: "1.5" } },
+            },
+          },
+        },
+      },
+      h2h: [{ fixture: { id: 1 } }],
+    },
+  ]);
+
+  assert.ok(parsed);
+  assert.equal(parsed.homeSeasonScoredPerGame, 2.1);
+  assert.equal(parsed.awaySeasonConcededPerGame, 1.7);
+  assert.equal(parsed.homeLast5ScoredPerGame, 2.2);
+  assert.equal(parsed.h2hRaw.length, 1);
+});
+
+test("Odds parser maps bet.id=2 Home/Away to DNB and ignores bet.id=13 First Half Winner", () => {
+  const quotes = parseFixtureOddsWithVigRemoval([
+    {
+      bookmakers: [
+        {
+          id: 8,
+          name: "Bet365",
+          bets: [
+            {
+              id: 2,
+              name: "Home/Away",
+              values: [
+                { value: "Home", odd: "1.53" },
+                { value: "Away", odd: "2.38" },
+              ],
+            },
+            {
+              id: 13,
+              name: "First Half Winner",
+              values: [
+                { value: "Home", odd: "2.75" },
+                { value: "Draw", odd: "2.25" },
+                { value: "Away", odd: "3.75" },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  const dnbHome = quotes.find((q) => q.marketCode === "DNB_HOME");
+  assert.ok(dnbHome);
+  assert.equal(dnbHome.decimalOdds, 1.53);
 });
