@@ -42,6 +42,7 @@ export class ApiRateLimitError extends Error {
 
 export interface ApiFootballResponse<T> {
   data: T;
+  paging?: { current: number; total: number };
   fromCache: boolean;
   fetchedAt: string;
   budget: ApiBudgetStatus;
@@ -280,6 +281,7 @@ async function fetchFromApiFootball<T>(options: {
 
   const json = (await response.json()) as {
     errors?: Record<string, string> | string[];
+    paging?: { current: number; total: number };
     response?: T;
   };
 
@@ -316,6 +318,7 @@ async function fetchFromApiFootball<T>(options: {
 
   return {
     data: payload,
+    paging: json.paging,
     fromCache: false,
     fetchedAt,
     budget,
@@ -403,6 +406,33 @@ export async function fetchFixturePredictions(
     cacheKey: `predictions:${fixtureId}:${slateDate}`,
     slateDate,
     ttlHours: 24,
+  });
+}
+
+/**
+ * Fetches pre-match odds across ALL fixtures globally for a given date (paginated, cached 6h).
+ * Lets Stage 1 screen the ENTIRE world's slate purely by odds & probability in 2–4 API calls
+ * with zero league bias.
+ */
+export async function fetchDailyOddsPage(
+  slateDate: string = getWatDateString(),
+  page: number = 1,
+  bookmakerId?: number
+) {
+  const params: Record<string, string | number> = {
+    date: slateDate,
+    page,
+  };
+  if (typeof bookmakerId === "number") {
+    params.bookmaker = bookmakerId;
+  }
+  const bmTag = typeof bookmakerId === "number" ? `bm_${bookmakerId}` : "all";
+  return fetchFromApiFootball<unknown[]>({
+    endpoint: "/odds",
+    params,
+    cacheKey: `daily_odds:${slateDate}:${bmTag}:p${page}`,
+    slateDate,
+    ttlHours: 6,
   });
 }
 

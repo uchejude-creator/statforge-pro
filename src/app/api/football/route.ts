@@ -3,6 +3,7 @@ import {
   ApiBudgetExceededError,
   ApiFootballConfigError,
   fetchDailyFixtures,
+  fetchDailyOddsPage,
   fetchFixtureOdds,
   fetchFixturePredictions,
   fetchFixtureScore,
@@ -78,6 +79,18 @@ export async function GET(request: NextRequest) {
           );
         }
         const result = await fetchFixturePredictions(fixtureId, slateDate);
+        return NextResponse.json({ ok: true, ...result });
+      }
+
+      case "daily_odds": {
+        const page = Math.max(1, Number(searchParams.get("page") ?? 1));
+        const bmParam = searchParams.get("bookmaker");
+        const bookmakerId = bmParam ? Number(bmParam) : undefined;
+        const result = await fetchDailyOddsPage(
+          slateDate,
+          page,
+          Number.isInteger(bookmakerId) ? bookmakerId : undefined
+        );
         return NextResponse.json({ ok: true, ...result });
       }
 

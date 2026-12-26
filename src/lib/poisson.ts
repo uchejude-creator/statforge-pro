@@ -100,10 +100,14 @@ export function estimateExpectedGoals(
     input.awayLast5AwayConcededPerGame
   );
 
-  const homeAttackStrength = homeScored / avgHome;
-  const awayDefenseWeakness = awayConceded / avgHome;
-  const awayAttackStrength = awayScored / avgAway;
-  const homeDefenseWeakness = homeConceded / avgAway;
+  // Empirical-Bayes shrinkage (25% toward league baseline) prevents small-sample
+  // goal rates from multiplying into unrealistic 90%+ probabilities or inflated edges.
+  const shrink = (rate: number, baseline: number) => rate * 0.75 + baseline * 0.25;
+
+  const homeAttackStrength = shrink(homeScored, avgHome) / avgHome;
+  const awayDefenseWeakness = shrink(awayConceded, avgHome) / avgHome;
+  const awayAttackStrength = shrink(awayScored, avgAway) / avgAway;
+  const homeDefenseWeakness = shrink(homeConceded, avgAway) / avgAway;
 
   const rawLambdaHome = homeAttackStrength * awayDefenseWeakness * avgHome;
   const rawLambdaAway = awayAttackStrength * homeDefenseWeakness * avgAway;
