@@ -127,3 +127,28 @@ test("Tavily failure without API key returns unavailable with zero fallback note
   assert.equal(res.notes.length, 0);
   assert.equal(res.cautionReason, "News check unavailable");
 });
+
+test("Tavily verifier rejects non-football company profiles and tavily.com knowledge pages", () => {
+  const fetchedAt = "2026-12-26T10:35:00.000Z";
+  const result = evaluateTavilyResults({
+    homeTeam: "Spartans",
+    awayTeam: "Edinburgh City",
+    fetchedAt,
+    results: [
+      {
+        title: "Spartans Gym",
+        url: "https://tavily.com/knowledge/company/HrVkOkORoQBN",
+        content:
+          "Spartans Gym and Fitness. Industry: Wellness and Fitness Services.",
+      },
+      {
+        title: "EDINBURGH CITY LTD.",
+        url: "https://example.com/companies/edinburgh-city-ltd",
+        content: "Medical Practices Headquarters: Edinburgh, United Kingdom.",
+      },
+    ],
+  });
+
+  assert.equal(result.status, "unverified_caution");
+  assert.equal(result.notes.length, 0);
+});

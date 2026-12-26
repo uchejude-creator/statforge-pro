@@ -26,7 +26,15 @@ const EXCLUDED_DOMAINS = [
   "tiktok.com",
   "youtube.com",
   "pinterest.com",
+  "tavily.com",
+  "linkedin.com",
+  "crunchbase.com",
+  "zoominfo.com",
+  "bloomberg.com",
 ];
+
+const FOOTBALL_CONTEXT_PATTERN =
+  /\b(football|soccer|match|fixture|lineup|starting xi|predicted xi|squad|manager|coach|striker|midfielder|defender|goalkeeper|keeper|goal|goals|league|premiership|championship|cup|derby|stadium|suspended|suspension|red card|yellow card|hamstring|ankle|knee|calf|groin|injury news|team news|preview|h2h|head[- ]to[- ]head|kickoff|kick-off)\b/i;
 
 const CRITICAL_CATEGORIES = new Set<VerifiedNewsNote["category"]>([
   "injury",
@@ -211,12 +219,25 @@ export function evaluateTavilyResults(params: {
     if (!isValidHttpUrl(item.url)) continue;
     if (seenUrls.has(item.url)) continue;
 
+    const hostname = new URL(item.url).hostname.toLowerCase();
+    if (
+      EXCLUDED_DOMAINS.some(
+        (d) => hostname === d || hostname.endsWith(`.${d}`)
+      )
+    ) {
+      continue;
+    }
+
     const title = (item.title ?? "").trim();
     const content = (item.content ?? "").trim();
     if (!content && !title) continue;
 
     const combined = `${title} ${content}`;
     const combinedLower = combined.toLowerCase();
+
+    // Require genuine football/match context so company profiles (e.g., "Spartans Gym")
+    // or non-sport pages can never pass as verified team news.
+    if (!FOOTBALL_CONTEXT_PATTERN.test(combinedLower)) continue;
 
     // Require relevance to at least one of the two teams (handles suffixes like "KV", "Utd", "FC")
     const mentionsTeam =
