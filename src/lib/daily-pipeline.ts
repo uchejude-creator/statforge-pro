@@ -220,14 +220,17 @@ export async function loadPersistedPicksFromSupabase(
 export async function runFullDailyPipeline(
   slateDate: string = getWatDateString()
 ): Promise<DailyPipelineOutput> {
-  // Stage 1: Narrow to top 3–5 candidates
-  const stage1 = await runStage1SlateEvaluation(slateDate, 5);
+  // Stage 1: Pull top 7 finalists (0 extra API-Football quota).
+  // Top 5 feed the Main Daily Pick unchanged; finalists 6–7 expand the pool for Alternative Singles.
+  const MAIN_PICK_FINALIST_LIMIT = 5;
+  const stage1 = await runStage1SlateEvaluation(slateDate, 7);
 
-  // Stage 2: Run Tavily research ONLY on Stage 1 finalists
-  const enrichedLegs: PickLeg[] = [];
+  // Stage 2: Run Tavily research on Stage 1 finalists
+  const enrichedMainCandidates: PickLeg[] = [];
+  const enrichedAllCandidates: PickLeg[] = [];
 
-  await Promise.all(
-    stage1.finalists.map(async (finalist: Stage1Finalist) => {
+  const enrichedGroups = await Promise.all(
+    stage1.finalists.map(async (finalist: Stage1Finalist, idx: number) => {
       const news = await searchFixtureTeamNews({
         homeTeam: finalist.homeTeam,
         awayTeam: finalist.awayTeam,
@@ -235,32 +238,41 @@ export async function runFullDailyPipeline(
         slateDate,
       });
 
-      for (const leg of finalist.legs) {
+      const legs: PickLeg[] = finalist.legs.map((leg) => {
         // Apply confidence penalty for flagged 2-day turnarounds
         const adjustedConfidence = news.hasTwoDayTurnaround
           ? Math.max(10, leg.confidenceScore - 10)
           : leg.confidenceScore;
 
-        enrichedLegs.push({
+        return {
           ...leg,
           confidenceScore: adjustedConfidence,
           newsStatus: news.status,
           newsNotes: news.notes,
-        });
-      }
+        };
+      });
+
+      return { idx, legs };
     })
   );
 
-  // Final pick selection (automatically drops 'unverified_caution' legs)
+  for (const group of enrichedGroups) {
+    enrichedAllCandidates.push(...group.legs);
+    if (group.idx < MAIN_PICK_FINALIST_LIMIT) {
+      enrichedMainCandidates.push(...group.legs);
+    }
+  }
+
+  // Final Main Daily Pick selection (strictly uses top 5 finalists — untouched logic)
   const pickCard = selectOptimalDailyPick({
     slateDate,
-    candidates: enrichedLegs,
+    candidates: enrichedMainCandidates,
     isMock: false,
   });
 
-  // Secondary alternative verified picks from other fixtures (zero extra API quota)
+  // Secondary alternative verified picks from other fixtures across all 7 finalists (strict quality gate)
   pickCard.alternatives = selectAlternativePicks({
-    candidates: enrichedLegs,
+    candidates: enrichedAllCandidates,
     mainPickLegs: pickCard.legs,
     maxAlternatives: 4,
   });

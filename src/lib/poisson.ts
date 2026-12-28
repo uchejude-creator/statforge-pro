@@ -532,10 +532,21 @@ export function selectOptimalDailyPick(params: {
   };
 }
 
+export const ALT_MIN_CONFIDENCE = 70;
+export const ALT_MIN_MODEL_PROB = 0.62;
+export const ALT_MIN_FAIR_IMPLIED_PROB = 0.52;
+
 /**
  * Selects up to `maxAlternatives` secondary verified picks from DIFFERENT matches
- * than the Main Pick so the user can view alternative games & varied odds on the side
- * without polluting the primary tracked pick card or consuming extra API quota.
+ * than the Main Pick so the user can view alternative games on the side without
+ * polluting the primary tracked pick card or consuming extra API quota.
+ *
+ * Quality-over-quota gate:
+ * - Confidence score >= 70
+ * - Model probability >= 62%
+ * - Fair market probability >= 52% (excludes bookmaker underdogs)
+ * - Blocks BTTS (GG) when H2H history is insufficient (< 2 meetings) or low (< 50% BTTS)
+ * - Always picks each match's safest, highest-probability market (no forced market variety)
  */
 export function selectAlternativePicks(params: {
   candidates: PickLeg[];
@@ -546,39 +557,36 @@ export function selectAlternativePicks(params: {
   const usedFixtureIds = new Set(params.mainPickLegs.map((l) => l.fixtureId));
 
   const eligible = params.candidates
-    .filter(
-      (leg) =>
-        !usedFixtureIds.has(leg.fixtureId) &&
-        leg.edgePercent >= MIN_EDGE_PERCENT &&
-        leg.modelProb >= 0.5 &&
-        !leg.bttsDowngraded &&
-        leg.newsStatus !== "unverified_caution"
-    )
+    .filter((leg) => {
+      if (usedFixtureIds.has(leg.fixtureId)) return false;
+      if (leg.edgePercent < MIN_EDGE_PERCENT) return false;
+      if (leg.modelProb < ALT_MIN_MODEL_PROB) return false;
+      if (leg.fairImpliedProb < ALT_MIN_FAIR_IMPLIED_PROB) return false;
+      if (leg.confidenceScore < ALT_MIN_CONFIDENCE) return false;
+      if (leg.bttsDowngraded) return false;
+      if (leg.newsStatus === "unverified_caution") return false;
+
+      if (leg.marketCode === "BTTS_YES") {
+        if (leg.h2h.insufficient) return false;
+        if (leg.h2h.bttsRate !== null && leg.h2h.bttsRate < 50) return false;
+      }
+
+      return true;
+    })
     .sort(
       (a, b) =>
-        b.modelProb * 40 +
-        b.edgePercent * 3.0 +
-        b.confidenceScore * 0.25 -
-        (a.modelProb * 40 + a.edgePercent * 3.0 + a.confidenceScore * 0.25)
+        b.modelProb * 65 +
+        Math.min(12, b.edgePercent) * 1.5 +
+        b.confidenceScore * 0.3 -
+        (a.modelProb * 65 +
+          Math.min(12, a.edgePercent) * 1.5 +
+          a.confidenceScore * 0.3)
     );
 
-  // Pick at most 1 best market per distinct fixture, and promote market diversity
-  // (prefer distinct markets before repeating Over 1.5 or any single market type).
+  // Pick strictly the single safest, highest-scoring market per distinct fixture (quality over variety).
   const seenFixtures = new Set<number>();
-  const marketCounts = new Map<MarketCode, number>();
   const alternatives: PickLeg[] = [];
 
-  // Pass 1: Prefer at most 1 pick per market type across distinct fixtures
-  for (const leg of eligible) {
-    if (seenFixtures.has(leg.fixtureId)) continue;
-    if ((marketCounts.get(leg.marketCode) ?? 0) >= 1) continue;
-    seenFixtures.add(leg.fixtureId);
-    marketCounts.set(leg.marketCode, (marketCounts.get(leg.marketCode) ?? 0) + 1);
-    alternatives.push(leg);
-    if (alternatives.length >= maxAlternatives) return alternatives;
-  }
-
-  // Pass 2: Fill remaining slots from unused fixtures if fewer than maxAlternatives
   for (const leg of eligible) {
     if (seenFixtures.has(leg.fixtureId)) continue;
     seenFixtures.add(leg.fixtureId);

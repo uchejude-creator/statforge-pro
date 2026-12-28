@@ -242,7 +242,7 @@ test("DNB / AH 0 draw settles as push_void and counts as 1.00 odds in a 2-leg co
   assert.equal(comboSettlement.settledOdds, 1.32);
 });
 
-test("selectAlternativePicks returns distinct single matches excluding main pick fixtures", () => {
+test("selectAlternativePicks enforces strict quality gates and picks safest market per match without forced diversity", () => {
   const baseLeg = (fixtureId: number, decimalOdds: number, overrides: Partial<PickLeg> = {}): PickLeg => ({
     fixtureId,
     leagueId: 39,
@@ -251,17 +251,17 @@ test("selectAlternativePicks returns distinct single matches excluding main pick
     kickoffUtc: "2026-12-24T18:00:00Z",
     homeTeam: `Home ${fixtureId}`,
     awayTeam: `Away ${fixtureId}`,
-    marketCode: "DNB_HOME",
-    marketLabel: "Draw No Bet — Home",
+    marketCode: "OVER_1_5",
+    marketLabel: "Over 1.5 Goals",
     decimalOdds,
     rawImpliedProb: 1 / decimalOdds,
-    fairImpliedProb: 0.55,
-    modelProb: 0.64,
+    fairImpliedProb: 0.65,
+    modelProb: 0.74,
     edgePercent: 9.0,
     confidenceScore: 80,
     expectedHomeGoals: 1.8,
     expectedAwayGoals: 0.9,
-    h2h: { meetingsCount: 3, bttsCount: 1, bttsRate: 33.3, insufficient: false, recentScores: [] },
+    h2h: { meetingsCount: 3, bttsCount: 2, bttsRate: 66.7, insufficient: false, recentScores: [] },
     bttsDowngraded: false,
     newsStatus: "verified",
     newsNotes: [],
@@ -272,21 +272,59 @@ test("selectAlternativePicks returns distinct single matches excluding main pick
   });
 
   const mainLeg = baseLeg(100, 1.6);
-  const alt1 = baseLeg(200, 1.54);
-  const alt1DuplicateFixture = baseLeg(200, 1.9, { marketCode: "UNDER_2_5" });
-  const alt2 = baseLeg(300, 1.98);
+  // Two distinct matches where OVER_1_5 is clearly safest — both should keep OVER_1_5 (no forced variety)
+  const alt1Safe = baseLeg(200, 1.32, { marketCode: "OVER_1_5", modelProb: 0.82, fairImpliedProb: 0.72, edgePercent: 10.0, confidenceScore: 84 });
+  const alt1RiskierSameFixture = baseLeg(200, 1.85, { marketCode: "BTTS_YES", modelProb: 0.64, fairImpliedProb: 0.54, edgePercent: 10.0, confidenceScore: 74 });
+  const alt2Safe = baseLeg(300, 1.35, { marketCode: "OVER_1_5", modelProb: 0.8, fairImpliedProb: 0.7, edgePercent: 10.0, confidenceScore: 82 });
+  // Strong BTTS with solid H2H (like Palace vs Arsenal) should pass
+  const alt3GoodBtts = baseLeg(350, 1.8, { marketCode: "BTTS_YES", modelProb: 0.66, fairImpliedProb: 0.52, edgePercent: 14.0, confidenceScore: 81 });
+  // Should be REJECTED:
   const droppedCaution = baseLeg(400, 1.75, { newsStatus: "unverified_caution" });
+  const droppedLowConf = baseLeg(401, 1.62, { marketCode: "DNB_HOME", confidenceScore: 53 });
+  const droppedUnderdog = baseLeg(402, 2.0, { marketCode: "X2", fairImpliedProb: 0.4688, modelProb: 0.6303, confidenceScore: 74 });
+  const droppedLowModelProb = baseLeg(403, 1.83, { marketCode: "DNB_HOME", modelProb: 0.58, fairImpliedProb: 0.52, confidenceScore: 72 });
+  const droppedBttsNoH2h = baseLeg(404, 1.62, {
+    marketCode: "BTTS_YES",
+    modelProb: 0.64,
+    fairImpliedProb: 0.57,
+    confidenceScore: 75,
+    h2h: { meetingsCount: 0, bttsCount: 0, bttsRate: null, insufficient: true, recentScores: [] },
+  });
+  const droppedBttsLowH2h = baseLeg(405, 1.8, {
+    marketCode: "BTTS_YES",
+    modelProb: 0.65,
+    fairImpliedProb: 0.54,
+    confidenceScore: 76,
+    h2h: { meetingsCount: 3, bttsCount: 0, bttsRate: 0, insufficient: false, recentScores: [] },
+  });
 
   const alternatives = selectAlternativePicks({
-    candidates: [mainLeg, alt1, alt1DuplicateFixture, alt2, droppedCaution],
+    candidates: [
+      mainLeg,
+      alt1Safe,
+      alt1RiskierSameFixture,
+      alt2Safe,
+      alt3GoodBtts,
+      droppedCaution,
+      droppedLowConf,
+      droppedUnderdog,
+      droppedLowModelProb,
+      droppedBttsNoH2h,
+      droppedBttsLowH2h,
+    ],
     mainPickLegs: [mainLeg],
     maxAlternatives: 4,
   });
 
-  assert.equal(alternatives.length, 2);
+  assert.equal(alternatives.length, 3);
   assert.deepEqual(
     alternatives.map((a) => a.fixtureId),
-    [200, 300]
+    [200, 300, 350]
+  );
+  assert.deepEqual(
+    alternatives.map((a) => a.marketCode),
+    ["OVER_1_5", "OVER_1_5", "BTTS_YES"],
+    "Should keep safest market per fixture without forcing artificial variety"
   );
 });
 
