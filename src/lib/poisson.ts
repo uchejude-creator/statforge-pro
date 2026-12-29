@@ -5,8 +5,9 @@ import type {
   PickLeg,
 } from "@/types/statforge";
 
-export const MIN_TARGET_ODDS = 2.0;
+export const MIN_TARGET_ODDS = 1.8;
 export const MAX_TARGET_ODDS = 3.0;
+export const MAIN_MIN_FAIR_IMPLIED_PROB = 0.48; // Blocks heavy contrarian bookmaker underdogs (e.g. 2.38 X2 at 39.7% fair prob)
 export const MIN_EDGE_PERCENT = 2.0; // Minimum positive edge after vig removal
 export const BTTS_DOWNGRADE_THRESHOLD = 60; // >= 60% H2H BTTS downgrades Under 2.5
 
@@ -415,16 +416,17 @@ export function selectOptimalDailyPick(params: {
 }): DailyPickCard {
   const generatedAt = new Date().toISOString();
 
-  // Filter out any legs with negative/insufficient edge or unverified critical news
+  // Filter out any legs with negative/insufficient edge, heavy bookmaker underdogs, or unverified critical news
   const qualified = params.candidates.filter(
     (leg) =>
       leg.edgePercent >= MIN_EDGE_PERCENT &&
-      leg.modelProb >= 0.46 &&
+      leg.modelProb >= 0.48 &&
+      leg.fairImpliedProb >= MAIN_MIN_FAIR_IMPLIED_PROB &&
       !leg.bttsDowngraded &&
       leg.newsStatus !== "unverified_caution"
   );
 
-  // 1. Best Single in [1.50, 2.20]
+  // 1. Best Single in [1.80, 3.00] (fallback only when no valid 2-leg combo exists)
   const qualifyingSingles = qualified
     .filter(
       (leg) =>
@@ -432,16 +434,16 @@ export function selectOptimalDailyPick(params: {
     )
     .map((leg) => ({
       leg,
-      // Balanced safety + edge value score so genuine 1.50–2.20 Singles (DNB, AH, 1X/X2, U2.5)
-      // compete fairly instead of always being crowded out by 1.22 Over 1.5 favorites.
       rankScore:
-        leg.modelProb * 42 + leg.edgePercent * 3.0 + leg.confidenceScore * 0.25,
+        leg.modelProb * 55 +
+        Math.min(14, leg.edgePercent) * 2.0 +
+        leg.confidenceScore * 0.25,
     }))
     .sort((a, b) => b.rankScore - a.rankScore);
 
   const bestSingle = qualifyingSingles[0] ?? null;
 
-  // 2. Best 2-Leg Combo from different matches with combined odds in [1.50, 2.20]
+  // 2. Best 2-Leg Combo from different matches with combined odds in [1.80, 3.00]
   const comboCandidates: Array<{
     legs: [PickLeg, PickLeg];
     combinedOdds: number;
@@ -464,10 +466,11 @@ export function selectOptimalDailyPick(params: {
 
       if (combinedEdge < MIN_EDGE_PERCENT) continue;
 
-      // Slight variance discount (-3) for 2-leg combos so a combo only beats a single
-      // when its combined safety + edge genuinely exceeds the best single.
+      // Safety-first combo ranking (capped edge prevents contrarian outliers from overriding safer pairs)
       const rankScore =
-        combinedProb * 42 + combinedEdge * 3.0 + avgConfidence * 0.25 - 3;
+        combinedProb * 55 +
+        Math.min(18, combinedEdge) * 2.0 +
+        avgConfidence * 0.25;
 
       comboCandidates.push({
         legs: [a, b],
@@ -493,40 +496,41 @@ export function selectOptimalDailyPick(params: {
       clvOdds: null,
       clvPercent: null,
       summaryNote:
-        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 2.00–3.00 odds.",
+        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 1.80–3.00 odds.",
       isMock: params.isMock,
       generatedAt,
     };
   }
 
-  if (bestSingle && (!bestCombo || bestSingle.rankScore >= bestCombo.rankScore)) {
+  // Prefer a valid 2-leg combo of high-probability legs whenever one exists; fall back to single otherwise
+  if (bestCombo) {
     return {
       slateDate: params.slateDate,
-      pickType: "single",
-      legs: [bestSingle.leg],
-      combinedOdds: bestSingle.leg.decimalOdds,
+      pickType: "combo",
+      legs: bestCombo.legs,
+      combinedOdds: bestCombo.combinedOdds,
       settledOdds: null,
       status: "pending",
       clvOdds: null,
       clvPercent: null,
-      summaryNote: `Single selection ranked #1 on safety & model edge (+${bestSingle.leg.edgePercent.toFixed(1)}% vs fair line).`,
+      summaryNote: `2-leg cross-match combo (${bestCombo.combinedOdds.toFixed(2)}x) with +${bestCombo.combinedEdge.toFixed(1)}% combined fair edge.`,
       isMock: params.isMock,
       generatedAt,
     };
   }
 
-  // bestCombo is guaranteed non-null here
-  const chosenCombo = bestCombo!;
+  // bestSingle is guaranteed non-null here
+  const chosenSingle = bestSingle!;
   return {
     slateDate: params.slateDate,
-    pickType: "combo",
-    legs: chosenCombo.legs,
-    combinedOdds: chosenCombo.combinedOdds,
+    pickType: "single",
+    legs: [chosenSingle.leg],
+    combinedOdds: chosenSingle.leg.decimalOdds,
     settledOdds: null,
     status: "pending",
     clvOdds: null,
     clvPercent: null,
-    summaryNote: `2-leg cross-match combo (${chosenCombo.combinedOdds.toFixed(2)}x) with +${chosenCombo.combinedEdge.toFixed(1)}% combined fair edge.`,
+    summaryNote: `Single selection ranked #1 on safety & model edge (+${chosenSingle.leg.edgePercent.toFixed(1)}% vs fair line).`,
     isMock: params.isMock,
     generatedAt,
   };
