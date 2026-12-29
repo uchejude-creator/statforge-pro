@@ -114,7 +114,7 @@ test("BTTS-heavy H2H automatically downgrades Under 2.5 picks", () => {
   assert.ok(evaluated.edgePercent < 0, "Haircut should erase marginal edge");
 });
 
-test("Combo selector enforces 1.80–3.00 odds band, prefers safe 2-leg combos, blocks heavy underdogs, and rejects same-match / stacked Under 2.5", () => {
+test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, blocks heavy underdogs, and rejects same-match / stacked Under 2.5", () => {
   const makeLeg = (overrides: Partial<PickLeg>): PickLeg => ({
     fixtureId: 100,
     leagueId: 39,
@@ -125,10 +125,10 @@ test("Combo selector enforces 1.80–3.00 odds band, prefers safe 2-leg combos, 
     awayTeam: "Away A",
     marketCode: "1X",
     marketLabel: "Double Chance — Home or Draw (1X)",
-    decimalOdds: 1.4,
-    rawImpliedProb: 0.7143,
-    fairImpliedProb: 0.67,
-    modelProb: 0.77,
+    decimalOdds: 1.45,
+    rawImpliedProb: 0.6897,
+    fairImpliedProb: 0.65,
+    modelProb: 0.75,
     edgePercent: 10.0,
     confidenceScore: 84,
     expectedHomeGoals: 1.8,
@@ -143,22 +143,24 @@ test("Combo selector enforces 1.80–3.00 odds band, prefers safe 2-leg combos, 
     ...overrides,
   });
 
-  const legA = makeLeg({ fixtureId: 101, decimalOdds: 1.3, marketCode: "OVER_1_5" });
+  const legA = makeLeg({ fixtureId: 101, decimalOdds: 1.45, marketCode: "OVER_1_5" });
   const legASame = makeLeg({ fixtureId: 101, decimalOdds: 1.5, marketCode: "1X" });
-  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.4, marketCode: "X2" });
-  const legTooHigh = makeLeg({ fixtureId: 104, decimalOdds: 2.5, fairImpliedProb: 0.49, modelProb: 0.58, marketCode: "DNB_HOME" });
+  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.52, marketCode: "X2" });
+  const legTooLow = makeLeg({ fixtureId: 103, decimalOdds: 1.3, marketCode: "OVER_1_5" });
+  const legTooHigh = makeLeg({ fixtureId: 104, decimalOdds: 2.2, fairImpliedProb: 0.49, modelProb: 0.58, marketCode: "DNB_HOME" });
 
   assert.equal(areLegsCombinable(legA, legASame), false, "Cannot pair same match");
-  assert.equal(areLegsCombinable(legA, legTooHigh), false, "1.30 * 2.50 = 3.25 > 3.00");
-  assert.equal(areLegsCombinable(legA, legB), true, "1.30 * 1.40 = 1.82 is inside 1.80–3.00");
+  assert.equal(areLegsCombinable(legTooLow, legB), false, "1.30 * 1.52 = 1.976 < 2.00");
+  assert.equal(areLegsCombinable(legA, legTooHigh), false, "1.45 * 2.20 = 3.19 > 3.00");
+  assert.equal(areLegsCombinable(legA, legB), true, "1.45 * 1.52 = 2.204 is inside 2.00–3.00");
 
   const u25A = makeLeg({ fixtureId: 201, decimalOdds: 1.5, marketCode: "UNDER_2_5" });
   const u25B = makeLeg({ fixtureId: 202, decimalOdds: 1.5, marketCode: "UNDER_2_5" });
   assert.equal(areLegsCombinable(u25A, u25B), false, "Must not stack two Under 2.5 legs");
 
-  const o15A = makeLeg({ fixtureId: 203, decimalOdds: 1.35, marketCode: "OVER_1_5" });
-  const o15B = makeLeg({ fixtureId: 204, decimalOdds: 1.35, marketCode: "OVER_1_5" });
-  assert.equal(areLegsCombinable(o15A, o15B), true, "Allows Over 1.5 pair inside 1.80–3.00 (1.82x)");
+  const o15A = makeLeg({ fixtureId: 203, decimalOdds: 1.45, marketCode: "OVER_1_5" });
+  const o15B = makeLeg({ fixtureId: 204, decimalOdds: 1.45, marketCode: "OVER_1_5" });
+  assert.equal(areLegsCombinable(o15A, o15B), true, "Allows Over 1.5 pair inside 2.00–3.00 (2.10x)");
 
   // Contrarian heavy underdog single (39.7% fair prob like Beitar X2 @ 2.38) must be blocked
   const contrarianUnderdog = makeLeg({
@@ -178,7 +180,7 @@ test("Combo selector enforces 1.80–3.00 odds band, prefers safe 2-leg combos, 
   });
   assert.equal(pick.pickType, "combo", "Must prefer safe 2-leg combo over contrarian underdog single");
   assert.equal(pick.legs.length, 2);
-  assert.ok(pick.combinedOdds !== null && pick.combinedOdds >= 1.8 && pick.combinedOdds <= 3.0);
+  assert.ok(pick.combinedOdds !== null && pick.combinedOdds >= 2.0 && pick.combinedOdds <= 3.0);
 
   const noPick = selectOptimalDailyPick({
     slateDate: "2026-12-29",

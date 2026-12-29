@@ -5,7 +5,7 @@ import type {
   PickLeg,
 } from "@/types/statforge";
 
-export const MIN_TARGET_ODDS = 1.8;
+export const MIN_TARGET_ODDS = 2.0;
 export const MAX_TARGET_ODDS = 3.0;
 export const MAIN_MIN_FAIR_IMPLIED_PROB = 0.48; // Blocks heavy contrarian bookmaker underdogs (e.g. 2.38 X2 at 39.7% fair prob)
 export const MIN_EDGE_PERCENT = 2.0; // Minimum positive edge after vig removal
@@ -426,7 +426,7 @@ export function selectOptimalDailyPick(params: {
       leg.newsStatus !== "unverified_caution"
   );
 
-  // 1. Best Single in [1.80, 3.00] (fallback only when no valid 2-leg combo exists)
+  // 1. Best Single in [2.00, 3.00] (fallback only when no valid 2-leg combo exists)
   const qualifyingSingles = qualified
     .filter(
       (leg) =>
@@ -443,7 +443,7 @@ export function selectOptimalDailyPick(params: {
 
   const bestSingle = qualifyingSingles[0] ?? null;
 
-  // 2. Best 2-Leg Combo from different matches with combined odds in [1.80, 3.00]
+  // 2. Best 2-Leg Combo from different matches with combined odds in [2.00, 3.00]
   const comboCandidates: Array<{
     legs: [PickLeg, PickLeg];
     combinedOdds: number;
@@ -496,7 +496,7 @@ export function selectOptimalDailyPick(params: {
       clvOdds: null,
       clvPercent: null,
       summaryNote:
-        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 1.80–3.00 odds.",
+        "No pick today. No fixture or 2-leg combination met the positive model edge and safety criteria within 2.00–3.00 odds.",
       isMock: params.isMock,
       generatedAt,
     };
