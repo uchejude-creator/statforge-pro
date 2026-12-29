@@ -7,9 +7,80 @@ import type {
 
 export const MIN_TARGET_ODDS = 2.0;
 export const MAX_TARGET_ODDS = 3.0;
-export const MAIN_MIN_FAIR_IMPLIED_PROB = 0.48; // Blocks heavy contrarian bookmaker underdogs (e.g. 2.38 X2 at 39.7% fair prob)
+export const MAIN_MIN_FAIR_IMPLIED_PROB = 0.48; // Blocks heavy contrarian bookmaker underdogs
 export const MIN_EDGE_PERCENT = 2.0; // Minimum positive edge after vig removal
 export const BTTS_DOWNGRADE_THRESHOLD = 60; // >= 60% H2H BTTS downgrades Under 2.5
+export const LOW_SCORING_H2H_AVG_THRESHOLD = 1.5; // <= 1.5 avg H2H goals blocks Over 1.5 / Over 2.5
+
+export function isDoubleChanceMarket(marketCode: MarketCode): boolean {
+  return marketCode === "1X" || marketCode === "X2";
+}
+
+export function hasLowScoringH2H(h2h: H2HSummary): boolean {
+  if (h2h.insufficient || !Array.isArray(h2h.recentScores) || h2h.recentScores.length < 2) {
+    return false;
+  }
+  const totalGoals = h2h.recentScores.reduce(
+    (sum, m) => sum + (Number(m.homeGoals) || 0) + (Number(m.awayGoals) || 0),
+    0
+  );
+  const avgGoals = totalGoals / h2h.recentScores.length;
+  return avgGoals <= LOW_SCORING_H2H_AVG_THRESHOLD;
+}
+
+export interface RecentScoringFormInput {
+  homeLast5ScoredPerGame: number | null;
+  awayLast5ScoredPerGame: number | null;
+  homeSeasonScoredPerGame: number;
+  awaySeasonScoredPerGame: number;
+}
+
+/**
+ * Checks multi-match recent scoring form (blending last-5 form with full season venue form)
+ * so Over 1.5, Over 2.5, and BTTS picks are blocked when teams are in a scoring drought.
+ */
+export function passesRecentScoringFormGuard(
+  marketCode: MarketCode,
+  form: RecentScoringFormInput | undefined
+): boolean {
+  if (!form) return true;
+
+  const homeBlended =
+    form.homeLast5ScoredPerGame !== null
+      ? form.homeLast5ScoredPerGame * 0.6 + form.homeSeasonScoredPerGame * 0.4
+      : form.homeSeasonScoredPerGame;
+  const awayBlended =
+    form.awayLast5ScoredPerGame !== null
+      ? form.awayLast5ScoredPerGame * 0.6 + form.awaySeasonScoredPerGame * 0.4
+      : form.awaySeasonScoredPerGame;
+
+  const combinedBlended = homeBlended + awayBlended;
+  const combinedLast5 =
+    form.homeLast5ScoredPerGame !== null && form.awayLast5ScoredPerGame !== null
+      ? form.homeLast5ScoredPerGame + form.awayLast5ScoredPerGame
+      : null;
+
+  if (marketCode === "BTTS_YES") {
+    if (homeBlended < 1.0 || awayBlended < 1.0) return false;
+    if (form.homeLast5ScoredPerGame !== null && form.homeLast5ScoredPerGame < 1.0) return false;
+    if (form.awayLast5ScoredPerGame !== null && form.awayLast5ScoredPerGame < 1.0) return false;
+    return true;
+  }
+
+  if (marketCode === "OVER_1_5") {
+    if (combinedBlended < 2.2) return false;
+    if (combinedLast5 !== null && combinedLast5 < 2.0) return false;
+    return true;
+  }
+
+  if (marketCode === "OVER_2_5") {
+    if (combinedBlended < 2.6) return false;
+    if (combinedLast5 !== null && combinedLast5 < 2.4) return false;
+    return true;
+  }
+
+  return true;
+}
 
 export const MARKET_LABELS: Record<MarketCode, string> = {
   "1X": "Double Chance — Home or Draw (1X)",
@@ -334,6 +405,14 @@ export function evaluateMarketCandidate(params: {
     modelProb = Math.max(0.05, modelProb - penalty);
   }
 
+  // Mirror Rule: Automatically downgrade Over 1.5 / Over 2.5 when recent H2H is low-scoring (<= 1.5 avg goals)
+  const lowScoringOverTrap =
+    (params.marketCode === "OVER_1_5" || params.marketCode === "OVER_2_5") &&
+    hasLowScoringH2H(params.h2h);
+  if (lowScoringOverTrap) {
+    modelProb = Math.max(0.05, modelProb - 0.1);
+  }
+
   const edgePercent = Number(
     ((modelProb - params.fairImpliedProb) * 100).toFixed(2)
   );
@@ -347,7 +426,7 @@ export function evaluateMarketCandidate(params: {
   if (params.h2h.insufficient) {
     score -= 8;
   }
-  if (bttsDowngraded) {
+  if (bttsDowngraded || lowScoringOverTrap) {
     score -= 25;
   }
 
@@ -416,9 +495,11 @@ export function selectOptimalDailyPick(params: {
 }): DailyPickCard {
   const generatedAt = new Date().toISOString();
 
-  // Filter out any legs with negative/insufficient edge, heavy bookmaker underdogs, or unverified critical news
+  // Filter out Double Chance (1X/X2), low-scoring H2H Over traps, heavy bookmaker underdogs, or unverified news
   const qualified = params.candidates.filter(
     (leg) =>
+      !isDoubleChanceMarket(leg.marketCode) &&
+      !((leg.marketCode === "OVER_1_5" || leg.marketCode === "OVER_2_5") && hasLowScoringH2H(leg.h2h)) &&
       leg.edgePercent >= MIN_EDGE_PERCENT &&
       leg.modelProb >= 0.48 &&
       leg.fairImpliedProb >= MAIN_MIN_FAIR_IMPLIED_PROB &&
@@ -563,6 +644,13 @@ export function selectAlternativePicks(params: {
   const eligible = params.candidates
     .filter((leg) => {
       if (usedFixtureIds.has(leg.fixtureId)) return false;
+      if (isDoubleChanceMarket(leg.marketCode)) return false;
+      if (
+        (leg.marketCode === "OVER_1_5" || leg.marketCode === "OVER_2_5") &&
+        hasLowScoringH2H(leg.h2h)
+      ) {
+        return false;
+      }
       if (leg.edgePercent < MIN_EDGE_PERCENT) return false;
       if (leg.modelProb < ALT_MIN_MODEL_PROB) return false;
       if (leg.fairImpliedProb < ALT_MIN_FAIR_IMPLIED_PROB) return false;

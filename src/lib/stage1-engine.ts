@@ -14,7 +14,11 @@ import {
   calculateMarketProbabilities,
   estimateExpectedGoals,
   evaluateMarketCandidate,
+  hasLowScoringH2H,
+  isDoubleChanceMarket,
   MIN_EDGE_PERCENT,
+  passesRecentScoringFormGuard,
+  type RecentScoringFormInput,
 } from "@/lib/poisson";
 import {
   parseFixtureOddsWithVigRemoval,
@@ -69,13 +73,37 @@ function buildFinalistFromEvaluation(params: {
   h2h: H2HSummary;
   quotes: ParsedMarketQuote[];
   sampleCompleteness: number;
+  recentForm?: RecentScoringFormInput;
 }): Stage1Finalist | null {
-  const { fixture, lambdaHome, lambdaAway, h2h, quotes, sampleCompleteness } =
-    params;
+  const {
+    fixture,
+    lambdaHome,
+    lambdaAway,
+    h2h,
+    quotes,
+    sampleCompleteness,
+    recentForm,
+  } = params;
   const modelProbs = calculateMarketProbabilities(lambdaHome, lambdaAway);
 
   const evaluatedLegs: PickLeg[] = [];
   for (const q of quotes) {
+    // Double Chance (1X/X2) disabled per user precision preference
+    if (isDoubleChanceMarket(q.marketCode)) continue;
+
+    // Block Over 1.5 / Over 2.5 when recent H2H averages <= 1.5 goals
+    if (
+      (q.marketCode === "OVER_1_5" || q.marketCode === "OVER_2_5") &&
+      hasLowScoringH2H(h2h)
+    ) {
+      continue;
+    }
+
+    // Block Over 1.5 / Over 2.5 / BTTS when multi-match recent scoring form is cold
+    if (!passesRecentScoringFormGuard(q.marketCode, recentForm)) {
+      continue;
+    }
+
     const evaluated = evaluateMarketCandidate({
       marketCode: q.marketCode,
       decimalOdds: q.decimalOdds,
@@ -121,12 +149,13 @@ function buildFinalistFromEvaluation(params: {
 
   if (evaluatedLegs.length === 0) return null;
 
-  evaluatedLegs.sort(
-    (a, b) =>
-      b.modelProb * 42 +
-      b.edgePercent * 3.0 -
-      (a.modelProb * 42 + a.edgePercent * 3.0)
-  );
+  // Cap edge weight at 14% so noisy lower-league edge spikes don't outrank cleaner fixtures
+  const rankLeg = (leg: PickLeg) =>
+    leg.modelProb * 55 +
+    Math.min(14, leg.edgePercent) * 2.0 +
+    leg.confidenceScore * 0.25;
+
+  evaluatedLegs.sort((a, b) => rankLeg(b) - rankLeg(a));
 
   const topLeg = evaluatedLegs[0];
   return {
@@ -141,13 +170,11 @@ function buildFinalistFromEvaluation(params: {
     expectedAwayGoals: lambdaAway,
     h2h,
     legs: evaluatedLegs,
-    bestScore: topLeg.modelProb * 42 + topLeg.edgePercent * 3.0,
+    bestScore: rankLeg(topLeg),
   };
 }
 
 const OUTCOME_MARKETS = new Set([
-  "1X",
-  "X2",
   "DNB_HOME",
   "DNB_AWAY",
   "AH_0_HOME",
@@ -157,10 +184,9 @@ const OUTCOME_MARKETS = new Set([
 ]);
 
 /**
- * Scores a fixture separately for outcome markets (1X, X2, DNB, AH 0/-0.5)
- * and goals markets (Over/Under 1.5, Under 2.5) — 100% league-agnostic — so
- * high-probability Double Chance / DNB / AH / Under 2.5 fixtures aren't crowded
- * out by 1.20 Over 1.5 games.
+ * Scores a fixture separately for outcome markets (DNB, AH 0/-0.5)
+ * and goals markets (Over/Under 1.5, Over/Under 2.5, BTTS) — 100% league-agnostic —
+ * while ignoring disabled Double Chance (1X/X2) quotes.
  */
 function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): {
   outcomeScore: number;
@@ -170,6 +196,7 @@ function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): {
   let goalsScore = 0;
 
   for (const q of quotes) {
+    if (isDoubleChanceMarket(q.marketCode)) continue;
     if (q.decimalOdds < 1.25 || q.decimalOdds > 3.0) continue;
     const sweetSpotBonus =
       q.decimalOdds >= 1.38 && q.decimalOdds <= 2.4 ? 0.05 : 0;
@@ -405,6 +432,12 @@ export async function runStage1SlateEvaluation(
           h2h,
           quotes,
           sampleCompleteness,
+          recentForm: {
+            homeLast5ScoredPerGame: stats.homeLast5ScoredPerGame,
+            awayLast5ScoredPerGame: stats.awayLast5ScoredPerGame,
+            homeSeasonScoredPerGame: stats.homeSeasonScoredPerGame,
+            awaySeasonScoredPerGame: stats.awaySeasonScoredPerGame,
+          },
         });
 
         if (finalist) {
@@ -641,6 +674,14 @@ export async function runStage1SlateEvaluation(
         h2h,
         quotes,
         sampleCompleteness,
+        recentForm: {
+          homeLast5ScoredPerGame: homeForm.last5VenueScored,
+          awayLast5ScoredPerGame: awayForm.last5VenueScored,
+          homeSeasonScoredPerGame:
+            homeStanding.home.goals.for / homeStanding.home.played,
+          awaySeasonScoredPerGame:
+            awayStanding.away.goals.for / awayStanding.away.played,
+        },
       });
 
       if (finalist) {

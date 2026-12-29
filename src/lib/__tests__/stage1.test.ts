@@ -6,6 +6,7 @@ import {
   calculateMarketProbabilities,
   estimateExpectedGoals,
   evaluateMarketCandidate,
+  passesRecentScoringFormGuard,
   removeVigDoubleChance,
   removeVigMutuallyExclusive,
   selectAlternativePicks,
@@ -114,7 +115,7 @@ test("BTTS-heavy H2H automatically downgrades Under 2.5 picks", () => {
   assert.ok(evaluated.edgePercent < 0, "Haircut should erase marginal edge");
 });
 
-test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, blocks heavy underdogs, and rejects same-match / stacked Under 2.5", () => {
+test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, blocks Double Chance (1X/X2), low-scoring H2H Over traps, and heavy underdogs", () => {
   const makeLeg = (overrides: Partial<PickLeg>): PickLeg => ({
     fixtureId: 100,
     leagueId: 39,
@@ -123,8 +124,8 @@ test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, 
     kickoffUtc: "2026-12-24T17:00:00Z",
     homeTeam: "Home A",
     awayTeam: "Away A",
-    marketCode: "1X",
-    marketLabel: "Double Chance — Home or Draw (1X)",
+    marketCode: "DNB_HOME",
+    marketLabel: "Draw No Bet — Home",
     decimalOdds: 1.45,
     rawImpliedProb: 0.6897,
     fairImpliedProb: 0.65,
@@ -133,7 +134,16 @@ test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, 
     confidenceScore: 84,
     expectedHomeGoals: 1.8,
     expectedAwayGoals: 0.8,
-    h2h: { meetingsCount: 3, bttsCount: 1, bttsRate: 33.3, insufficient: false, recentScores: [] },
+    h2h: {
+      meetingsCount: 2,
+      bttsCount: 1,
+      bttsRate: 50,
+      insufficient: false,
+      recentScores: [
+        { date: "2026-03-01", season: 2025, homeTeam: "Home A", awayTeam: "Away A", homeGoals: 2, awayGoals: 1 },
+        { date: "2025-10-01", season: 2025, homeTeam: "Away A", awayTeam: "Home A", homeGoals: 1, awayGoals: 1 },
+      ],
+    },
     bttsDowngraded: false,
     newsStatus: "verified",
     newsNotes: [],
@@ -144,8 +154,8 @@ test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, 
   });
 
   const legA = makeLeg({ fixtureId: 101, decimalOdds: 1.45, marketCode: "OVER_1_5" });
-  const legASame = makeLeg({ fixtureId: 101, decimalOdds: 1.5, marketCode: "1X" });
-  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.52, marketCode: "X2" });
+  const legASame = makeLeg({ fixtureId: 101, decimalOdds: 1.5, marketCode: "DNB_HOME" });
+  const legB = makeLeg({ fixtureId: 102, decimalOdds: 1.52, marketCode: "DNB_AWAY" });
   const legTooLow = makeLeg({ fixtureId: 103, decimalOdds: 1.3, marketCode: "OVER_1_5" });
   const legTooHigh = makeLeg({ fixtureId: 104, decimalOdds: 2.2, fairImpliedProb: 0.49, modelProb: 0.58, marketCode: "DNB_HOME" });
 
@@ -162,11 +172,43 @@ test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, 
   const o15B = makeLeg({ fixtureId: 204, decimalOdds: 1.45, marketCode: "OVER_1_5" });
   assert.equal(areLegsCombinable(o15A, o15B), true, "Allows Over 1.5 pair inside 2.00–3.00 (2.10x)");
 
-  // Contrarian heavy underdog single (39.7% fair prob like Beitar X2 @ 2.38) must be blocked
+  // Double Chance (1X/X2) must be excluded completely
+  const dcLeg1X = makeLeg({ fixtureId: 801, decimalOdds: 1.45, marketCode: "1X" });
+  const dcLegX2 = makeLeg({ fixtureId: 802, decimalOdds: 1.5, marketCode: "X2" });
+  assert.equal(
+    selectOptimalDailyPick({ slateDate: "2026-12-29", candidates: [dcLeg1X, dcLegX2], isMock: true }).pickType,
+    "no_pick",
+    "Double Chance (1X/X2) must be blocked"
+  );
+
+  // Low-scoring H2H Over 1.5 trap (like Newport-Shrewsbury 1-0, 1-0) must be blocked
+  const lowScoringOverTrap = makeLeg({
+    fixtureId: 901,
+    decimalOdds: 1.3,
+    marketCode: "OVER_1_5",
+    h2h: {
+      meetingsCount: 2,
+      bttsCount: 0,
+      bttsRate: 0,
+      insufficient: false,
+      recentScores: [
+        { date: "2026-03-28", season: 2025, homeTeam: "Newport", awayTeam: "Shrewsbury", homeGoals: 1, awayGoals: 0 },
+        { date: "2025-11-15", season: 2025, homeTeam: "Shrewsbury", awayTeam: "Newport", homeGoals: 1, awayGoals: 0 },
+      ],
+    },
+  });
+  const strongLeg2 = makeLeg({ fixtureId: 902, decimalOdds: 1.78, marketCode: "AH_0_AWAY" });
+  assert.equal(
+    selectOptimalDailyPick({ slateDate: "2026-12-29", candidates: [lowScoringOverTrap, strongLeg2], isMock: true }).pickType,
+    "no_pick",
+    "Low-scoring H2H (1-0, 1-0) Over 1.5 trap must be rejected"
+  );
+
+  // Contrarian heavy underdog single (< 48% fair prob) must be blocked
   const contrarianUnderdog = makeLeg({
     fixtureId: 999,
     decimalOdds: 2.38,
-    marketCode: "X2",
+    marketCode: "DNB_AWAY",
     fairImpliedProb: 0.3969,
     modelProb: 0.6516,
     edgePercent: 25.47,
@@ -188,6 +230,29 @@ test("Combo selector enforces 2.00–3.00 odds band, prefers safe 2-leg combos, 
     isMock: true,
   });
   assert.equal(noPick.pickType, "no_pick", "Single contrarian underdog < 48% fair prob must be rejected");
+});
+
+test("passesRecentScoringFormGuard blocks cold-scoring Over and BTTS picks while passing in-form attacks", () => {
+  const coldForm = {
+    homeLast5ScoredPerGame: 0.8,
+    awayLast5ScoredPerGame: 0.6,
+    homeSeasonScoredPerGame: 1.0,
+    awaySeasonScoredPerGame: 0.8,
+  };
+  assert.equal(passesRecentScoringFormGuard("OVER_1_5", coldForm), false, "Cold combined form must block Over 1.5");
+  assert.equal(passesRecentScoringFormGuard("OVER_2_5", coldForm), false, "Cold combined form must block Over 2.5");
+  assert.equal(passesRecentScoringFormGuard("BTTS_YES", coldForm), false, "Cold attack must block BTTS");
+  assert.equal(passesRecentScoringFormGuard("DNB_HOME", coldForm), true, "Non-goal markets are unaffected");
+
+  const activeForm = {
+    homeLast5ScoredPerGame: 2.0,
+    awayLast5ScoredPerGame: 1.4,
+    homeSeasonScoredPerGame: 1.8,
+    awaySeasonScoredPerGame: 1.3,
+  };
+  assert.equal(passesRecentScoringFormGuard("OVER_1_5", activeForm), true);
+  assert.equal(passesRecentScoringFormGuard("OVER_2_5", activeForm), true);
+  assert.equal(passesRecentScoringFormGuard("BTTS_YES", activeForm), true);
 });
 
 test("DNB / AH 0 draw settles as push_void and counts as 1.00 odds in a 2-leg combo", () => {
