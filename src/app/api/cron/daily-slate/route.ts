@@ -6,6 +6,8 @@ import {
 import { runFullDailyPipeline } from "@/lib/daily-pipeline";
 import { getWatDateString } from "@/lib/time";
 
+export const maxDuration = 300;
+
 function isAuthorizedCron(request: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET;
   if (!cronSecret) {

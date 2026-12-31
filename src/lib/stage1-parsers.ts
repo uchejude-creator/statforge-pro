@@ -1,4 +1,6 @@
 import {
+  isDoubleChanceMarket,
+  isTopLiquidLeague,
   removeVigDoubleChance,
   removeVigMutuallyExclusive,
 } from "./poisson.ts";
@@ -466,4 +468,127 @@ export function parseFixtureOddsWithVigRemoval(
   }
 
   return results;
+}
+
+const OUTCOME_MARKETS = new Set<MarketCode>([
+  "DNB_HOME",
+  "DNB_AWAY",
+  "AH_0_HOME",
+  "AH_0_AWAY",
+  "AH_MINUS_0_5_HOME",
+  "AH_MINUS_0_5_AWAY",
+]);
+
+/**
+ * Scores a fixture separately for outcome markets (DNB, AH 0/-0.5)
+ * and goals markets (Over/Under 1.5, Over/Under 2.5, BTTS), favoring playable
+ * sweet-spot odds and high-floor markets while ignoring disabled Double Chance (1X/X2).
+ */
+export function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): {
+  outcomeScore: number;
+  goalsScore: number;
+} {
+  let outcomeScore = 0;
+  let goalsScore = 0;
+
+  for (const q of quotes) {
+    if (isDoubleChanceMarket(q.marketCode)) continue;
+    if (q.decimalOdds < 1.25 || q.decimalOdds > 3.0) continue;
+    const sweetSpotBonus =
+      q.decimalOdds >= 1.32 && q.decimalOdds <= 2.3 ? 0.05 : 0;
+    const marketFloorBonus =
+      q.marketCode === "OVER_1_5" ||
+      q.marketCode === "DNB_HOME" ||
+      q.marketCode === "DNB_AWAY" ||
+      q.marketCode === "AH_0_HOME" ||
+      q.marketCode === "AH_0_AWAY"
+        ? 0.03
+        : q.marketCode === "OVER_2_5"
+          ? -0.04
+          : 0;
+    const score = q.fairImpliedProb + sweetSpotBonus + marketFloorBonus;
+
+    if (OUTCOME_MARKETS.has(q.marketCode)) {
+      if (score > outcomeScore) outcomeScore = score;
+    } else {
+      if (score > goalsScore) goalsScore = score;
+    }
+  }
+
+  return { outcomeScore, goalsScore };
+}
+
+export interface ScreenedCandidate {
+  fixture: RawFixture;
+  quotes: ParsedMarketQuote[];
+}
+
+/**
+ * Selects balanced Stage 1 candidates for deep /predictions evaluation:
+ * - Reserves up to half the slots for active Top Liquid Leagues (e.g. Premier League,
+ *   La Liga, Serie A, Bundesliga, Ligue 1, UCL) so major fixtures are never crowded out
+ *   by short-odds small-league matches.
+ * - Fills remaining slots across ALL leagues globally (interleaving outcome + goals markets)
+ *   so strong smaller-league matchups still compete head-to-head.
+ */
+export function selectStage1Candidates(
+  entries: Array<{ fixture: RawFixture; quotes: ParsedMarketQuote[] }>,
+  maxCandidates: number = 18
+): ScreenedCandidate[] {
+  const topLiquidOutcome: Array<ScreenedCandidate & { score: number }> = [];
+  const topLiquidGoals: Array<ScreenedCandidate & { score: number }> = [];
+  const globalOutcome: Array<ScreenedCandidate & { score: number }> = [];
+  const globalGoals: Array<ScreenedCandidate & { score: number }> = [];
+
+  for (const entry of entries) {
+    const { outcomeScore, goalsScore } = scoreFixtureByMarketProbability(
+      entry.quotes
+    );
+    const topLiquid = isTopLiquidLeague(entry.fixture.league.id);
+
+    if (outcomeScore > 0) {
+      globalOutcome.push({ ...entry, score: outcomeScore });
+      if (topLiquid) {
+        topLiquidOutcome.push({ ...entry, score: outcomeScore });
+      }
+    }
+    if (goalsScore > 0) {
+      globalGoals.push({ ...entry, score: goalsScore });
+      if (topLiquid) {
+        topLiquidGoals.push({ ...entry, score: goalsScore });
+      }
+    }
+  }
+
+  topLiquidOutcome.sort((a, b) => b.score - a.score);
+  topLiquidGoals.sort((a, b) => b.score - a.score);
+  globalOutcome.sort((a, b) => b.score - a.score);
+  globalGoals.sort((a, b) => b.score - a.score);
+
+  const selected: ScreenedCandidate[] = [];
+  const seenIds = new Set<number>();
+
+  const pushUnique = (item: ScreenedCandidate | undefined, limit: number) => {
+    if (!item || selected.length >= limit) return;
+    if (seenIds.has(item.fixture.fixture.id)) return;
+    seenIds.add(item.fixture.fixture.id);
+    selected.push({ fixture: item.fixture, quotes: item.quotes });
+  };
+
+  // Phase 1: Reserve balanced coverage for active Top Liquid Leagues (up to 50% of slots)
+  const topLiquidQuota = Math.min(10, Math.ceil(maxCandidates * 0.5));
+  const maxTopLen = Math.max(topLiquidOutcome.length, topLiquidGoals.length);
+  for (let i = 0; i < maxTopLen && selected.length < topLiquidQuota; i++) {
+    pushUnique(topLiquidOutcome[i], topLiquidQuota);
+    pushUnique(topLiquidGoals[i], topLiquidQuota);
+  }
+
+  // Phase 2: Fill remaining slots across ALL leagues globally (outcome + goals interleaved)
+  const maxGlobalLen = Math.max(globalOutcome.length, globalGoals.length);
+  for (let i = 0; i < maxGlobalLen && selected.length < maxCandidates; i++) {
+    pushUnique(globalOutcome[i], maxCandidates);
+    pushUnique(globalGoals[i], maxCandidates);
+  }
+
+  return selected;
 }

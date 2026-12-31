@@ -6,6 +6,7 @@ import {
   calculateMarketProbabilities,
   estimateExpectedGoals,
   evaluateMarketCandidate,
+  passesOver25SafetyGate,
   passesRecentScoringFormGuard,
   removeVigDoubleChance,
   removeVigMutuallyExclusive,
@@ -21,6 +22,8 @@ import {
   parseFixtureOddsWithVigRemoval,
   parseLastTwoSeasonsH2H,
   parsePredictionStats,
+  selectStage1Candidates,
+  type RawFixture,
 } from "../stage1-parsers.ts";
 import type { H2HSummary, PickLeg } from "../../types/statforge.ts";
 
@@ -558,4 +561,224 @@ test("BTTS (GG), Over 2.5 settlement and separate Alternative Singles KPI tracki
   assert.equal(altKpis.lost, 1);
   assert.equal(altKpis.hitRatePercent, 50);
   assert.equal(altKpis.averageOdds, 1.9);
+});
+
+test("Bayesian calibration anchors raw Poisson to market prior and caps fake streak edges", () => {
+  // Exact St. Johnstone vs Hearts profile: extreme 5-game streak (5.8 gpg) vs Bet365 63.6% fair line
+  const xg = estimateExpectedGoals({
+    leagueAvgHomeGoals: 1.46,
+    leagueAvgAwayGoals: 1.16,
+    homeSeasonScoredPerGame: 1.7,
+    homeSeasonConcededPerGame: 1.9,
+    awaySeasonScoredPerGame: 2.6,
+    awaySeasonConcededPerGame: 1.9,
+    homeLast10ScoredPerGame: null,
+    homeLast10ConcededPerGame: null,
+    awayLast10ScoredPerGame: null,
+    awayLast10ConcededPerGame: null,
+    homeLast5HomeScoredPerGame: 2.6,
+    homeLast5HomeConcededPerGame: 3.2,
+    awayLast5AwayScoredPerGame: 2.8,
+    awayLast5AwayConcededPerGame: 1.0,
+  });
+
+  // Winsorized last-5 + tighter shrinkage prevents absurd ~5.0 total xG blowups
+  assert.ok(
+    xg.lambdaHome + xg.lambdaAway < 4.6,
+    `Expected total xG < 4.6, got ${xg.lambdaHome + xg.lambdaAway}`
+  );
+
+  const evaluated = evaluateMarketCandidate({
+    marketCode: "OVER_2_5",
+    decimalOdds: 1.5,
+    fairImpliedProb: 0.636,
+    rawModelProb: 0.874,
+    h2h: {
+      meetingsCount: 1,
+      bttsCount: 0,
+      bttsRate: null,
+      insufficient: true,
+      recentScores: [
+        { date: "2026-09-20", season: 2026, homeTeam: "Hearts", awayTeam: "ST Johnstone", homeGoals: 2, awayGoals: 1 },
+      ],
+    },
+    sampleCompleteness: 0.8,
+  });
+
+  // Calibrated edge is capped at +10% (not fake +23.8%) and missing H2H suppresses confidence
+  assert.ok(evaluated.edgePercent <= 10.0, `Expected edge <= 10%, got ${evaluated.edgePercent}%`);
+  assert.ok(evaluated.modelProb <= 0.7361, `Expected calibrated prob <= 0.736, got ${evaluated.modelProb}`);
+  assert.ok(evaluated.confidenceScore < 72, `Expected confidence < 72 with missing H2H, got ${evaluated.confidenceScore}`);
+});
+
+test("Strict Over 2.5 gate blocks insufficient H2H, low-scoring H2H, and weak market support", () => {
+  const insufficientH2H: H2HSummary = {
+    meetingsCount: 1,
+    bttsCount: 0,
+    bttsRate: null,
+    insufficient: true,
+    recentScores: [
+      { date: "2026-09-20", season: 2026, homeTeam: "Hearts", awayTeam: "ST Johnstone", homeGoals: 2, awayGoals: 1 },
+    ],
+  };
+  const tightH2H: H2HSummary = {
+    meetingsCount: 2,
+    bttsCount: 1,
+    bttsRate: 50,
+    insufficient: false,
+    recentScores: [
+      { date: "2026-03-01", season: 2025, homeTeam: "A", awayTeam: "B", homeGoals: 1, awayGoals: 1 },
+      { date: "2025-11-01", season: 2025, homeTeam: "B", awayTeam: "A", homeGoals: 1, awayGoals: 0 },
+    ],
+  };
+  const highScoringH2H: H2HSummary = {
+    meetingsCount: 2,
+    bttsCount: 2,
+    bttsRate: 100,
+    insufficient: false,
+    recentScores: [
+      { date: "2026-03-01", season: 2025, homeTeam: "A", awayTeam: "B", homeGoals: 2, awayGoals: 1 },
+      { date: "2025-11-01", season: 2025, homeTeam: "B", awayTeam: "A", homeGoals: 2, awayGoals: 2 },
+    ],
+  };
+
+  assert.equal(passesOver25SafetyGate({ fairImpliedProb: 0.64, h2h: insufficientH2H }), false);
+  assert.equal(passesOver25SafetyGate({ fairImpliedProb: 0.64, h2h: tightH2H }), false);
+  assert.equal(passesOver25SafetyGate({ fairImpliedProb: 0.52, h2h: highScoringH2H }), false);
+  assert.equal(passesOver25SafetyGate({ fairImpliedProb: 0.6, h2h: highScoringH2H }), true);
+});
+
+test("selectStage1Candidates guarantees Top Liquid Leagues screening slots alongside global matches", () => {
+  const makeFixture = (id: number, leagueId: number, leagueName: string): RawFixture => ({
+    fixture: { id, date: "2026-12-30T19:45:00Z", status: { short: "NS" } },
+    league: { id: leagueId, name: leagueName, country: "Test", season: 2026 },
+    teams: {
+      home: { id: id * 10, name: `Home ${id}` },
+      away: { id: id * 10 + 1, name: `Away ${id}` },
+    },
+    goals: { home: null, away: null },
+  });
+
+  // 15 lower-tier fixtures with ultra-short 1.26 Over 1.5 lines (highest raw fairProb)
+  const lowerEntries = Array.from({ length: 15 }, (_, idx) => ({
+    fixture: makeFixture(100 + idx, 999, "Lower Tier League"),
+    quotes: [{ marketCode: "OVER_1_5" as const, decimalOdds: 1.26, fairImpliedProb: 0.78 }],
+  }));
+
+  // 6 Premier League fixtures with slightly sharper playable odds
+  const eplEntries = Array.from({ length: 6 }, (_, idx) => ({
+    fixture: makeFixture(200 + idx, 39, "Premier League"),
+    quotes: [
+      { marketCode: "OVER_1_5" as const, decimalOdds: 1.35, fairImpliedProb: 0.71 },
+      { marketCode: "DNB_HOME" as const, decimalOdds: 1.55, fairImpliedProb: 0.62 },
+    ],
+  }));
+
+  const selected = selectStage1Candidates([...lowerEntries, ...eplEntries], 18);
+  assert.equal(selected.length, 18);
+
+  const eplSelectedCount = selected.filter((c) => c.fixture.league.id === 39).length;
+  const lowerSelectedCount = selected.filter((c) => c.fixture.league.id === 999).length;
+
+  assert.equal(eplSelectedCount, 6, "All 6 active Premier League matches must receive screening slots");
+  assert.equal(lowerSelectedCount, 12, "Smaller leagues still retain full global slots without being banned");
+});
+
+test("High-floor combo selector prefers sharp Premier League Over 1.5 + DNB over noisy Over 2.5 + BTTS", () => {
+  const verifiedH2H: H2HSummary = {
+    meetingsCount: 3,
+    bttsCount: 2,
+    bttsRate: 66.7,
+    insufficient: false,
+    recentScores: [
+      { date: "2026-04-01", season: 2025, homeTeam: "H", awayTeam: "A", homeGoals: 2, awayGoals: 1 },
+      { date: "2025-11-01", season: 2025, homeTeam: "A", awayTeam: "H", homeGoals: 1, awayGoals: 2 },
+      { date: "2025-04-01", season: 2024, homeTeam: "H", awayTeam: "A", homeGoals: 2, awayGoals: 0 },
+    ],
+  };
+
+  const makeLeg = (overrides: Partial<PickLeg>): PickLeg => ({
+    fixtureId: 1,
+    leagueId: 39,
+    leagueName: "Premier League",
+    leagueCountry: "England",
+    kickoffUtc: "2026-12-30T20:00:00Z",
+    homeTeam: "Home",
+    awayTeam: "Away",
+    marketCode: "OVER_1_5",
+    marketLabel: "Over 1.5 Goals",
+    decimalOdds: 1.4,
+    rawImpliedProb: 0.714,
+    fairImpliedProb: 0.68,
+    modelProb: 0.73,
+    edgePercent: 5.0,
+    confidenceScore: 76,
+    expectedHomeGoals: 1.9,
+    expectedAwayGoals: 1.1,
+    h2h: verifiedH2H,
+    bttsDowngraded: false,
+    newsStatus: "verified",
+    newsNotes: [],
+    legStatus: "pending",
+    finalHomeGoals: null,
+    finalAwayGoals: null,
+    ...overrides,
+  });
+
+  const eplSafe1 = makeLeg({
+    fixtureId: 501,
+    leagueId: 39,
+    marketCode: "OVER_1_5",
+    decimalOdds: 1.38,
+    fairImpliedProb: 0.7,
+    modelProb: 0.74,
+    edgePercent: 4.0,
+    confidenceScore: 76,
+  });
+  const eplSafe2 = makeLeg({
+    fixtureId: 502,
+    leagueId: 39,
+    marketCode: "DNB_HOME",
+    decimalOdds: 1.58,
+    fairImpliedProb: 0.61,
+    modelProb: 0.66,
+    edgePercent: 5.0,
+    confidenceScore: 75,
+  });
+
+  const noisyOver25 = makeLeg({
+    fixtureId: 601,
+    leagueId: 999,
+    leagueName: "Small League",
+    marketCode: "OVER_2_5",
+    decimalOdds: 1.55,
+    fairImpliedProb: 0.61,
+    modelProb: 0.71,
+    edgePercent: 10.0,
+    confidenceScore: 78,
+  });
+  const noisyBtts = makeLeg({
+    fixtureId: 602,
+    leagueId: 999,
+    leagueName: "Small League",
+    marketCode: "BTTS_YES",
+    decimalOdds: 1.65,
+    fairImpliedProb: 0.58,
+    modelProb: 0.68,
+    edgePercent: 10.0,
+    confidenceScore: 77,
+  });
+
+  const card = selectOptimalDailyPick({
+    slateDate: "2026-12-30",
+    candidates: [noisyOver25, noisyBtts, eplSafe1, eplSafe2],
+    isMock: false,
+  });
+
+  assert.equal(card.pickType, "combo");
+  assert.deepEqual(
+    card.legs.map((l) => l.fixtureId).sort((a, b) => a - b),
+    [501, 502],
+    "High-floor Premier League Over 1.5 + DNB combo must outrank volatile Over 2.5 + BTTS combo"
+  );
 });

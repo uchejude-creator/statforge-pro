@@ -437,6 +437,35 @@ export async function fetchDailyOddsPage(
 }
 
 /**
+ * Fetches pre-match odds for a specific league & date (cached 6h).
+ * Guarantees top liquid leagues (e.g. Premier League, La Liga, Serie A, UCL)
+ * are never missed due to global daily pagination cutoffs.
+ */
+export async function fetchLeagueDailyOdds(
+  leagueId: number,
+  season: number,
+  slateDate: string = getWatDateString(),
+  bookmakerId?: number
+) {
+  const params: Record<string, string | number> = {
+    league: leagueId,
+    season,
+    date: slateDate,
+  };
+  if (typeof bookmakerId === "number") {
+    params.bookmaker = bookmakerId;
+  }
+  const bmTag = typeof bookmakerId === "number" ? `bm_${bookmakerId}` : "all";
+  return fetchFromApiFootball<unknown[]>({
+    endpoint: "/odds",
+    params,
+    cacheKey: `league_odds:${leagueId}:${season}:${slateDate}:${bmTag}`,
+    slateDate,
+    ttlHours: 6,
+  });
+}
+
+/**
  * Fetches pre-match odds for top candidate fixtures only (cached 6h).
  */
 export async function fetchFixtureOdds(

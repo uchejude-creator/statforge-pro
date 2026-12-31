@@ -8,24 +8,97 @@ import type {
 export const MIN_TARGET_ODDS = 2.0;
 export const MAX_TARGET_ODDS = 3.0;
 export const MAIN_MIN_FAIR_IMPLIED_PROB = 0.48; // Blocks heavy contrarian bookmaker underdogs
-export const MIN_EDGE_PERCENT = 2.0; // Minimum positive edge after vig removal
+export const COMBO_LEG_MIN_FAIR_IMPLIED_PROB = 0.52; // Each leg in a 2-leg Main Combo must be a true market favorite
+export const MIN_EDGE_PERCENT = 1.5; // Minimum positive calibrated edge after Bayesian market anchoring
+export const MARKET_ANCHOR_WEIGHT = 0.5; // 50% vig-removed market prior + 50% Poisson signal
+export const MAX_CALIBRATED_EDGE = 0.1; // Cap max positive calibrated edge vs sharp market at +10%
 export const BTTS_DOWNGRADE_THRESHOLD = 60; // >= 60% H2H BTTS downgrades Under 2.5
 export const LOW_SCORING_H2H_AVG_THRESHOLD = 1.5; // <= 1.5 avg H2H goals blocks Over 1.5 / Over 2.5
+export const OVER_2_5_MIN_FAIR_IMPLIED_PROB = 0.56; // Require clear market backing for 3-goal Over 2.5 lines
+export const OVER_2_5_MIN_H2H_AVG = 2.5; // Require verified H2H averaging >= 2.5 goals/gm for Over 2.5
+
+/**
+ * High-liquidity leagues where Bet365 lines, team news, and season stats are sharpest.
+ * Used to guarantee screening coverage and as a mild tiebreaker (never a hard ban on other leagues).
+ */
+export const TOP_LIQUID_LEAGUE_IDS = new Set<number>([
+  39, // England - Premier League
+  140, // Spain - La Liga
+  135, // Italy - Serie A
+  78, // Germany - Bundesliga
+  61, // France - Ligue 1
+  2, // UEFA Champions League
+  3, // UEFA Europa League
+  848, // UEFA Conference League
+  40, // England - Championship
+  88, // Netherlands - Eredivisie
+  94, // Portugal - Primeira Liga
+  179, // Scotland - Premiership
+  144, // Belgium - Jupiler Pro League
+  203, // Turkey - Super Lig
+  71, // Brazil - Serie A
+  128, // Argentina - Liga Profesional
+  253, // USA - MLS
+]);
+
+/**
+ * Core Tier-1 leagues given top priority for targeted daily odds top-up if absent from global pages.
+ */
+export const CORE_TOP_LEAGUE_IDS = new Set<number>([
+  39, // Premier League
+  140, // La Liga
+  135, // Serie A
+  78, // Bundesliga
+  61, // Ligue 1
+  2, // UEFA Champions League
+  3, // UEFA Europa League
+  848, // UEFA Conference League
+  40, // Championship
+  88, // Eredivisie
+  94, // Primeira Liga
+]);
+
+export function isTopLiquidLeague(leagueId: number): boolean {
+  return TOP_LIQUID_LEAGUE_IDS.has(leagueId);
+}
 
 export function isDoubleChanceMarket(marketCode: MarketCode): boolean {
   return marketCode === "1X" || marketCode === "X2";
 }
 
-export function hasLowScoringH2H(h2h: H2HSummary): boolean {
+export function getH2HAverageGoals(h2h: H2HSummary): number | null {
   if (h2h.insufficient || !Array.isArray(h2h.recentScores) || h2h.recentScores.length < 2) {
-    return false;
+    return null;
   }
   const totalGoals = h2h.recentScores.reduce(
     (sum, m) => sum + (Number(m.homeGoals) || 0) + (Number(m.awayGoals) || 0),
     0
   );
-  const avgGoals = totalGoals / h2h.recentScores.length;
-  return avgGoals <= LOW_SCORING_H2H_AVG_THRESHOLD;
+  return totalGoals / h2h.recentScores.length;
+}
+
+export function hasLowScoringH2H(h2h: H2HSummary): boolean {
+  const avgGoals = getH2HAverageGoals(h2h);
+  return avgGoals !== null && avgGoals <= LOW_SCORING_H2H_AVG_THRESHOLD;
+}
+
+/**
+ * Strict gate for Over 2.5 Goals (3-goal requirement):
+ * - Requires clear bookmaker market support (>= 56% fair probability)
+ * - Requires verified H2H history (>= 2 recent meetings) averaging >= 2.5 goals/game
+ */
+export function passesOver25SafetyGate(params: {
+  fairImpliedProb: number;
+  h2h: H2HSummary;
+}): boolean {
+  if (params.fairImpliedProb < OVER_2_5_MIN_FAIR_IMPLIED_PROB) {
+    return false;
+  }
+  const avgGoals = getH2HAverageGoals(params.h2h);
+  if (avgGoals === null || avgGoals < OVER_2_5_MIN_H2H_AVG) {
+    return false;
+  }
+  return true;
 }
 
 export interface RecentScoringFormInput {
@@ -76,6 +149,10 @@ export function passesRecentScoringFormGuard(
   if (marketCode === "OVER_2_5") {
     if (combinedBlended < 2.6) return false;
     if (combinedLast5 !== null && combinedLast5 < 2.4) return false;
+    // Require both sides to have scoring threat, or one powerhouse attack driving >= 2.8 combined
+    const bothActive = homeBlended >= 0.9 && awayBlended >= 0.9;
+    const dominantAttack = Math.max(homeBlended, awayBlended) >= 1.8 && combinedBlended >= 2.8;
+    if (!bothActive && !dominantAttack) return false;
     return true;
   }
 
@@ -139,16 +216,21 @@ export function estimateExpectedGoals(
     last10Val: number | null,
     last5VenueVal: number | null
   ): number => {
-    let weightedSum = seasonVal * 0.45;
-    let totalWeight = 0.45;
+    let weightedSum = seasonVal * 0.5;
+    let totalWeight = 0.5;
 
     if (last10Val !== null && Number.isFinite(last10Val)) {
       weightedSum += last10Val * 0.3;
       totalWeight += 0.3;
     }
     if (last5VenueVal !== null && Number.isFinite(last5VenueVal)) {
-      weightedSum += last5VenueVal * 0.25;
-      totalWeight += 0.25;
+      // Winsorize noisy 5-game streaks to +/- 0.65 goals/game from season baseline
+      const cappedLast5 = Math.min(
+        seasonVal + 0.65,
+        Math.max(seasonVal - 0.65, last5VenueVal)
+      );
+      weightedSum += cappedLast5 * 0.2;
+      totalWeight += 0.2;
     }
     return weightedSum / totalWeight;
   };
@@ -174,9 +256,9 @@ export function estimateExpectedGoals(
     input.awayLast5AwayConcededPerGame
   );
 
-  // Blend shrunk multiplicative attack/defense strength (50%) with direct match-level
-  // additive expectation (50%) so high-scoring lower leagues don't blow up xG or inflate Over 1.5 edges.
-  const shrink = (rate: number, baseline: number) => rate * 0.75 + baseline * 0.25;
+  // Blend shrunk multiplicative attack/defense strength (40%) with direct match-level
+  // additive expectation (60%) so high-variance streaks don't hallucinate 5.0 xG matches.
+  const shrink = (rate: number, baseline: number) => rate * 0.7 + baseline * 0.3;
 
   const homeAttackStrength = shrink(homeScored, avgHome) / avgHome;
   const awayDefenseWeakness = shrink(awayConceded, avgHome) / avgHome;
@@ -188,16 +270,16 @@ export function estimateExpectedGoals(
   const addLambdaHome = (shrink(homeScored, avgHome) + shrink(awayConceded, avgHome)) / 2;
   const addLambdaAway = (shrink(awayScored, avgAway) + shrink(homeConceded, avgAway)) / 2;
 
-  const rawLambdaHome = multLambdaHome * 0.5 + addLambdaHome * 0.5;
-  const rawLambdaAway = multLambdaAway * 0.5 + addLambdaAway * 0.5;
+  const rawLambdaHome = multLambdaHome * 0.4 + addLambdaHome * 0.6;
+  const rawLambdaAway = multLambdaAway * 0.4 + addLambdaAway * 0.6;
 
   // Guard against extreme division outliers while preserving real variance
   const clamp = (val: number, min: number, max: number) =>
     Math.min(max, Math.max(min, val));
 
   return {
-    lambdaHome: Number(clamp(rawLambdaHome, 0.25, 4.2).toFixed(3)),
-    lambdaAway: Number(clamp(rawLambdaAway, 0.2, 3.8).toFixed(3)),
+    lambdaHome: Number(clamp(rawLambdaHome, 0.25, 3.4).toFixed(3)),
+    lambdaAway: Number(clamp(rawLambdaAway, 0.2, 3.0).toFixed(3)),
   };
 }
 
@@ -389,7 +471,16 @@ export function evaluateMarketCandidate(params: {
   sampleCompleteness: number; // 0..1 based on standings + form availability
 }): EvaluatedMarketCandidate {
   const rawImpliedProb = rawImpliedProbability(params.decimalOdds);
-  let modelProb = params.rawModelProb;
+  // Market-anchored Bayesian calibration: anchor raw Poisson output to the vig-removed
+  // Bet365 market prior and cap extreme upside disagreement so 5-game streaks don't
+  // generate fake +24% edges that outrank razor-sharp Premier League lines.
+  const bayesianProb =
+    params.fairImpliedProb * MARKET_ANCHOR_WEIGHT +
+    params.rawModelProb * (1 - MARKET_ANCHOR_WEIGHT);
+  let modelProb = Math.min(
+    0.96,
+    Math.max(0.05, Math.min(params.fairImpliedProb + MAX_CALIBRATED_EDGE, bayesianProb))
+  );
   let bttsDowngraded = false;
 
   // Rule 4: Automatically downgrade Under 2.5 when recent H2H frequently hits BTTS
@@ -417,14 +508,16 @@ export function evaluateMarketCandidate(params: {
     ((modelProb - params.fairImpliedProb) * 100).toFixed(2)
   );
 
-  // Confidence score (0..100): combines safety (modelProb), verified edge, and data completeness
+  // Confidence score (0..100): combines calibrated probability, market consensus,
+  // realistic capped edge, and data completeness
   let score =
-    modelProb * 55 + // safety weight
-    Math.min(12, Math.max(0, edgePercent)) * 2.5 + // edge weight
-    params.sampleCompleteness * 15; // data reliability weight
+    modelProb * 42 + // calibrated model safety
+    params.fairImpliedProb * 20 + // sharp market consensus anchor
+    Math.min(10, Math.max(0, edgePercent)) * 2.2 + // capped edge weight
+    params.sampleCompleteness * 16; // data reliability weight
 
   if (params.h2h.insufficient) {
-    score -= 8;
+    score -= 10;
   }
   if (bttsDowngraded || lowScoringOverTrap) {
     score -= 25;
@@ -484,8 +577,46 @@ export function areLegsCombinable(legA: PickLeg, legB: PickLeg): boolean {
 }
 
 /**
+ * Computes a stability & reliability adjustment for ranking candidate legs:
+ * - Rewards high-floor markets (Over 1.5, DNB, AH 0, heavy-favorite AH -0.5)
+ * - Penalizes high-variance markets (Over 2.5, BTTS) and missing H2H history
+ * - Adds a modest sharp-market tiebreaker for top liquid leagues without banning smaller leagues
+ */
+export function getLegStabilityAdjustment(leg: PickLeg): number {
+  let bonus = 0;
+
+  if (
+    leg.marketCode === "OVER_1_5" ||
+    leg.marketCode === "DNB_HOME" ||
+    leg.marketCode === "DNB_AWAY" ||
+    leg.marketCode === "AH_0_HOME" ||
+    leg.marketCode === "AH_0_AWAY"
+  ) {
+    bonus += 3.0;
+  } else if (
+    (leg.marketCode === "AH_MINUS_0_5_HOME" ||
+      leg.marketCode === "AH_MINUS_0_5_AWAY") &&
+    leg.fairImpliedProb >= 0.6
+  ) {
+    bonus += 2.5;
+  } else if (leg.marketCode === "OVER_2_5" || leg.marketCode === "BTTS_YES") {
+    bonus -= 3.5;
+  }
+
+  if (leg.h2h.insufficient) {
+    bonus -= 2.5;
+  }
+
+  if (isTopLiquidLeague(leg.leagueId)) {
+    bonus += 2.5;
+  }
+
+  return bonus;
+}
+
+/**
  * Ranks all qualifying single selections and valid 2-leg combinations by true
- * safety and model value (not by chasing 2.20 odds), returning the optimal
+ * calibrated safety, market consensus, and stability, returning the optimal
  * DailyPickCard or "no_pick" if nothing qualifies.
  */
 export function selectOptimalDailyPick(params: {
@@ -495,11 +626,13 @@ export function selectOptimalDailyPick(params: {
 }): DailyPickCard {
   const generatedAt = new Date().toISOString();
 
-  // Filter out Double Chance (1X/X2), low-scoring H2H Over traps, heavy bookmaker underdogs, or unverified news
+  // Filter out Double Chance (1X/X2), low-scoring H2H Over traps, unverified Over 2.5,
+  // heavy bookmaker underdogs, or unverified news
   const qualified = params.candidates.filter(
     (leg) =>
       !isDoubleChanceMarket(leg.marketCode) &&
       !((leg.marketCode === "OVER_1_5" || leg.marketCode === "OVER_2_5") && hasLowScoringH2H(leg.h2h)) &&
+      !(leg.marketCode === "OVER_2_5" && !passesOver25SafetyGate({ fairImpliedProb: leg.fairImpliedProb, h2h: leg.h2h })) &&
       leg.edgePercent >= MIN_EDGE_PERCENT &&
       leg.modelProb >= 0.48 &&
       leg.fairImpliedProb >= MAIN_MIN_FAIR_IMPLIED_PROB &&
@@ -516,15 +649,22 @@ export function selectOptimalDailyPick(params: {
     .map((leg) => ({
       leg,
       rankScore:
-        leg.modelProb * 55 +
-        Math.min(14, leg.edgePercent) * 2.0 +
-        leg.confidenceScore * 0.25,
+        leg.modelProb * 45 +
+        leg.fairImpliedProb * 30 +
+        Math.min(10, leg.edgePercent) * 1.4 +
+        leg.confidenceScore * 0.2 +
+        getLegStabilityAdjustment(leg),
     }))
     .sort((a, b) => b.rankScore - a.rankScore);
 
   const bestSingle = qualifyingSingles[0] ?? null;
 
   // 2. Best 2-Leg Combo from different matches with combined odds in [2.00, 3.00]
+  // Enforce that every combo leg is a genuine market favorite (>= 52% fair probability)
+  const comboEligible = qualified.filter(
+    (leg) => leg.fairImpliedProb >= COMBO_LEG_MIN_FAIR_IMPLIED_PROB
+  );
+
   const comboCandidates: Array<{
     legs: [PickLeg, PickLeg];
     combinedOdds: number;
@@ -533,10 +673,10 @@ export function selectOptimalDailyPick(params: {
     rankScore: number;
   }> = [];
 
-  for (let i = 0; i < qualified.length; i++) {
-    for (let j = i + 1; j < qualified.length; j++) {
-      const a = qualified[i];
-      const b = qualified[j];
+  for (let i = 0; i < comboEligible.length; i++) {
+    for (let j = i + 1; j < comboEligible.length; j++) {
+      const a = comboEligible[i];
+      const b = comboEligible[j];
       if (!areLegsCombinable(a, b)) continue;
 
       const combinedOdds = Number((a.decimalOdds * b.decimalOdds).toFixed(2));
@@ -547,11 +687,15 @@ export function selectOptimalDailyPick(params: {
 
       if (combinedEdge < MIN_EDGE_PERCENT) continue;
 
-      // Safety-first combo ranking (capped edge prevents contrarian outliers from overriding safer pairs)
+      // High-floor, market-anchored combo ranking
+      const stabilityScore =
+        getLegStabilityAdjustment(a) + getLegStabilityAdjustment(b);
       const rankScore =
-        combinedProb * 55 +
-        Math.min(18, combinedEdge) * 2.0 +
-        avgConfidence * 0.25;
+        combinedProb * 50 +
+        combinedFairProb * 35 +
+        Math.min(10, combinedEdge) * 1.4 +
+        avgConfidence * 0.2 +
+        stabilityScore;
 
       comboCandidates.push({
         legs: [a, b],
@@ -648,6 +792,15 @@ export function selectAlternativePicks(params: {
       if (
         (leg.marketCode === "OVER_1_5" || leg.marketCode === "OVER_2_5") &&
         hasLowScoringH2H(leg.h2h)
+      ) {
+        return false;
+      }
+      if (
+        leg.marketCode === "OVER_2_5" &&
+        !passesOver25SafetyGate({
+          fairImpliedProb: leg.fairImpliedProb,
+          h2h: leg.h2h,
+        })
       ) {
         return false;
       }

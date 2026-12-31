@@ -6,17 +6,21 @@ import {
   fetchFixtureOdds,
   fetchFixturePredictions,
   fetchHeadToHead,
+  fetchLeagueDailyOdds,
   fetchLeagueStandings,
   fetchTeamLastFixtures,
   getApiBudgetStatus,
 } from "@/lib/api-football";
 import {
   calculateMarketProbabilities,
+  CORE_TOP_LEAGUE_IDS,
   estimateExpectedGoals,
   evaluateMarketCandidate,
+  getLegStabilityAdjustment,
   hasLowScoringH2H,
   isDoubleChanceMarket,
   MIN_EDGE_PERCENT,
+  passesOver25SafetyGate,
   passesRecentScoringFormGuard,
   type RecentScoringFormInput,
 } from "@/lib/poisson";
@@ -25,6 +29,7 @@ import {
   parseLastTwoSeasonsH2H,
   parsePredictionStats,
   parseRecentForm,
+  selectStage1Candidates,
   type ParsedMarketQuote,
   type RawFixture,
   type RawStandingsWrapper,
@@ -99,6 +104,14 @@ function buildFinalistFromEvaluation(params: {
       continue;
     }
 
+    // Strict Over 2.5 gate: require verified H2H (>= 2 meetings, >= 2.5 avg goals) and clear market support
+    if (
+      q.marketCode === "OVER_2_5" &&
+      !passesOver25SafetyGate({ fairImpliedProb: q.fairImpliedProb, h2h })
+    ) {
+      continue;
+    }
+
     // Block Over 1.5 / Over 2.5 / BTTS when multi-match recent scoring form is cold
     if (!passesRecentScoringFormGuard(q.marketCode, recentForm)) {
       continue;
@@ -149,11 +162,13 @@ function buildFinalistFromEvaluation(params: {
 
   if (evaluatedLegs.length === 0) return null;
 
-  // Cap edge weight at 14% so noisy lower-league edge spikes don't outrank cleaner fixtures
+  // Market-anchored, high-floor leg ranking (prevents volatile streak spikes from beating sharp fixtures)
   const rankLeg = (leg: PickLeg) =>
-    leg.modelProb * 55 +
-    Math.min(14, leg.edgePercent) * 2.0 +
-    leg.confidenceScore * 0.25;
+    leg.modelProb * 45 +
+    leg.fairImpliedProb * 30 +
+    Math.min(10, leg.edgePercent) * 1.4 +
+    leg.confidenceScore * 0.2 +
+    getLegStabilityAdjustment(leg);
 
   evaluatedLegs.sort((a, b) => rankLeg(b) - rankLeg(a));
 
@@ -174,43 +189,11 @@ function buildFinalistFromEvaluation(params: {
   };
 }
 
-const OUTCOME_MARKETS = new Set([
-  "DNB_HOME",
-  "DNB_AWAY",
-  "AH_0_HOME",
-  "AH_0_AWAY",
-  "AH_MINUS_0_5_HOME",
-  "AH_MINUS_0_5_AWAY",
-]);
-
-/**
- * Scores a fixture separately for outcome markets (DNB, AH 0/-0.5)
- * and goals markets (Over/Under 1.5, Over/Under 2.5, BTTS) — 100% league-agnostic —
- * while ignoring disabled Double Chance (1X/X2) quotes.
- */
-function scoreFixtureByMarketProbability(quotes: ParsedMarketQuote[]): {
-  outcomeScore: number;
-  goalsScore: number;
-} {
-  let outcomeScore = 0;
-  let goalsScore = 0;
-
-  for (const q of quotes) {
-    if (isDoubleChanceMarket(q.marketCode)) continue;
-    if (q.decimalOdds < 1.25 || q.decimalOdds > 3.0) continue;
-    const sweetSpotBonus =
-      q.decimalOdds >= 1.38 && q.decimalOdds <= 2.4 ? 0.05 : 0;
-    const score = q.fairImpliedProb + sweetSpotBonus;
-
-    if (OUTCOME_MARKETS.has(q.marketCode)) {
-      if (score > outcomeScore) outcomeScore = score;
-    } else {
-      if (score > goalsScore) goalsScore = score;
-    }
-  }
-
-  return { outcomeScore, goalsScore };
-}
+export {
+  scoreFixtureByMarketProbability,
+  selectStage1Candidates,
+  type ScreenedCandidate,
+} from "@/lib/stage1-parsers";
 
 /**
  * Runs Stage 1 across the FULL global daily slate with ZERO league bias:
@@ -259,15 +242,27 @@ export async function runStage1SlateEvaluation(
   }
 
   // ---- Step 1: Pull GLOBAL daily pre-match odds across ALL leagues (Bet365 = 8) ----
-  // This evaluates every priced match in the world without favoring any league.
+  // Scans up to 10 global pages (~100 matches) + targeted top-up for any active Tier-1
+  // league (e.g. Premier League, La Liga, Serie A, UCL) missing due to pagination cutoff.
   const oddsByFixture = new Map<number, ParsedMarketQuote[]>();
   let uncachedCallsThisRun = fixturesResp.fromCache ? 0 : 1;
   let globalOddsAvailable = false;
 
-  const MAX_ODDS_PAGES = 6;
+  const ingestOddsItems = (items: RawDailyOddsItem[]) => {
+    for (const item of items) {
+      const fid = item?.fixture?.id;
+      if (typeof fid !== "number" || !fixtureById.has(fid)) continue;
+      const parsed = parseFixtureOddsWithVigRemoval([item]);
+      if (parsed.length > 0) {
+        oddsByFixture.set(fid, parsed);
+      }
+    }
+  };
+
+  const MAX_ODDS_PAGES = 10;
   for (let page = 1; page <= MAX_ODDS_PAGES; page++) {
     const budget = await getApiBudgetStatus(slateDate);
-    if (budget.remaining < 18) break;
+    if (budget.remaining < 24) break;
 
     if (uncachedCallsThisRun >= 8) {
       await sleep(6500);
@@ -285,14 +280,7 @@ export async function runStage1SlateEvaluation(
         globalOddsAvailable = true;
       }
 
-      for (const item of items) {
-        const fid = item?.fixture?.id;
-        if (typeof fid !== "number" || !fixtureById.has(fid)) continue;
-        const parsed = parseFixtureOddsWithVigRemoval([item]);
-        if (parsed.length > 0) {
-          oddsByFixture.set(fid, parsed);
-        }
-      }
+      ingestOddsItems(items);
 
       if (items.length === 0) break;
       if (!pageResp.fromCache && page >= (pageResp.paging?.total ?? 1)) break;
@@ -308,57 +296,78 @@ export async function runStage1SlateEvaluation(
     }
   }
 
-  // ---- Step 2A: Global Odds -> Pure Probability Ranking Across ALL Markets (Zero League Bias!) ----
-  if (globalOddsAvailable && oddsByFixture.size > 0) {
-    const outcomeRanked: Array<{
-      fixture: RawFixture;
-      quotes: ParsedMarketQuote[];
-      score: number;
-    }> = [];
-    const goalsRanked: Array<{
-      fixture: RawFixture;
-      quotes: ParsedMarketQuote[];
-      score: number;
-    }> = [];
+  // Targeted Tier-1 League Odds Top-Up: guarantee active Premier League / Top-5 / UEFA
+  // matches are NEVER invisible just because they fell past global page 10.
+  const missingCoreLeagues = new Map<
+    string,
+    { leagueId: number; season: number; missingCount: number }
+  >();
+  for (const f of upcomingFixtures) {
+    if (!CORE_TOP_LEAGUE_IDS.has(f.league.id)) continue;
+    if (oddsByFixture.has(f.fixture.id)) continue;
+    const key = `${f.league.id}:${f.league.season}`;
+    const existing = missingCoreLeagues.get(key);
+    if (existing) existing.missingCount++;
+    else {
+      missingCoreLeagues.set(key, {
+        leagueId: f.league.id,
+        season: f.league.season,
+        missingCount: 1,
+      });
+    }
+  }
 
+  const leaguesToTopUp = [...missingCoreLeagues.values()]
+    .sort((a, b) => b.missingCount - a.missingCount)
+    .slice(0, 5);
+
+  for (const lg of leaguesToTopUp) {
+    const budget = await getApiBudgetStatus(slateDate);
+    if (budget.remaining < 20) break;
+
+    if (uncachedCallsThisRun >= 8) {
+      await sleep(6500);
+    }
+
+    try {
+      const lgResp = await fetchLeagueDailyOdds(
+        lg.leagueId,
+        lg.season,
+        slateDate,
+        8
+      );
+      if (!lgResp.fromCache) uncachedCallsThisRun++;
+      const items = (
+        Array.isArray(lgResp.data) ? lgResp.data : []
+      ) as RawDailyOddsItem[];
+      if (items.length > 0) {
+        globalOddsAvailable = true;
+        ingestOddsItems(items);
+      }
+    } catch (error) {
+      if (error instanceof ApiPlanRestrictedError) break;
+      if (error instanceof ApiRateLimitError) {
+        await sleep(8000);
+        break;
+      }
+      continue;
+    }
+  }
+
+  // ---- Step 2A: Balanced Global + Top-Liquid Screening -> Deep /predictions Evaluation ----
+  if (globalOddsAvailable && oddsByFixture.size > 0) {
+    const pricedEntries: Array<{
+      fixture: RawFixture;
+      quotes: ParsedMarketQuote[];
+    }> = [];
     for (const [fid, quotes] of oddsByFixture.entries()) {
       const fixture = fixtureById.get(fid);
-      if (!fixture) continue;
-      const { outcomeScore, goalsScore } = scoreFixtureByMarketProbability(quotes);
-      if (outcomeScore > 0) {
-        outcomeRanked.push({ fixture, quotes, score: outcomeScore });
-      }
-      if (goalsScore > 0) {
-        goalsRanked.push({ fixture, quotes, score: goalsScore });
+      if (fixture) {
+        pricedEntries.push({ fixture, quotes });
       }
     }
 
-    outcomeRanked.sort((a, b) => b.score - a.score);
-    goalsRanked.sort((a, b) => b.score - a.score);
-
-    // Interleave top global outcome-market candidates (1X/X2/DNB/AH) and top global
-    // goals-market candidates (O1.5/U2.5) so every allowed market type gets evaluated fairly!
-    const topGlobalCandidates: Array<{
-      fixture: RawFixture;
-      quotes: ParsedMarketQuote[];
-    }> = [];
-    const seenIds = new Set<number>();
-    const maxCandidates = 12;
-
-    for (let i = 0; i < Math.max(outcomeRanked.length, goalsRanked.length); i++) {
-      const outItem = outcomeRanked[i];
-      if (outItem && !seenIds.has(outItem.fixture.fixture.id)) {
-        seenIds.add(outItem.fixture.fixture.id);
-        topGlobalCandidates.push({ fixture: outItem.fixture, quotes: outItem.quotes });
-        if (topGlobalCandidates.length >= maxCandidates) break;
-      }
-      const goalItem = goalsRanked[i];
-      if (goalItem && !seenIds.has(goalItem.fixture.fixture.id)) {
-        seenIds.add(goalItem.fixture.fixture.id);
-        topGlobalCandidates.push({ fixture: goalItem.fixture, quotes: goalItem.quotes });
-        if (topGlobalCandidates.length >= maxCandidates) break;
-      }
-    }
+    const topGlobalCandidates = selectStage1Candidates(pricedEntries, 18);
 
     const finalists: Stage1Finalist[] = [];
 
